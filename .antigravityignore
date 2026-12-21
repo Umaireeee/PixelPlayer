@@ -1,0 +1,11 @@
+﻿.gradle/
+.idea/
+build/
+**/build/
+*.apk
+*.aab
+*.so
+*.png
+*.jpg
+*.webp
+baselineprofile/
