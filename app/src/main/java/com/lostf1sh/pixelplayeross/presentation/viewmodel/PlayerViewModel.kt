@@ -3119,10 +3119,17 @@ class PlayerViewModel @Inject constructor(
     }
 
     fun startVibePreset(preset: VibePreset, maxTracks: Int = 35) {
+        val selectionSeed = System.currentTimeMillis()
+        val excludeFirstSongId = playbackStateHolder.stablePlayerState.value.currentSong?.id
         viewModelScope.launch {
             val result = try {
                 withContext(Dispatchers.IO) {
-                    buildVibePresetQueue(preset, maxTracks)
+                    buildVibePresetQueue(
+                        preset = preset,
+                        maxTracks = maxTracks,
+                        selectionSeed = selectionSeed,
+                        excludeFirstSongId = excludeFirstSongId
+                    )
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -3206,7 +3213,9 @@ class PlayerViewModel @Inject constructor(
 
     private suspend fun buildVibePresetQueue(
         preset: VibePreset,
-        maxTracks: Int
+        maxTracks: Int,
+        selectionSeed: Long = 0L,
+        excludeFirstSongId: String? = null
     ): VibeQueueBuildResult {
         val localSongs = djAnalysisRepository.getLocalSongs()
         val songsById = localSongs.associateBy { it.id }
@@ -3228,7 +3237,13 @@ class PlayerViewModel @Inject constructor(
                 ?: return@mapNotNull null
             profile.toVibeCandidate(artist = song.artist, title = song.title)
         }
-        val orderedIds = VibeQueueEngine.buildPresetQueue(preset, pool, maxTracks)
+        val orderedIds = VibeQueueEngine.buildPresetQueue(
+            preset = preset,
+            pool = pool,
+            maxTracks = maxTracks,
+            selectionSeed = selectionSeed,
+            excludeFirstSongId = excludeFirstSongId
+        )
         val orderedSongs = orderedIds.mapNotNull { songsById[it] }
         return VibeQueueBuildResult(
             songs = orderedSongs,

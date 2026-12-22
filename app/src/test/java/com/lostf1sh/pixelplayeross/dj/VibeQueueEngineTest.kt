@@ -247,4 +247,125 @@ class VibeQueueEngineTest {
         val blankQueue = VibeQueueEngine.buildPresetQueue(VibePreset.GROOVE, blankArtists, maxTracks = 10)
         assertEquals(setOf("blank1", "blank2"), blankQueue.toSet())
     }
+
+    @Test
+    fun `late night excludes warm bass heavy high energy track once enough chill tracks exist`() {
+        val chillTracks = (0 until 12).map { index ->
+            track(
+                id = "chill$index",
+                bpm = 80f + index,
+                energy = 0.22f,
+                brightness = 0.24f,
+                punch = 0.24f
+            )
+        }
+        val hotTrack = track(
+            id = "bassHeavyHot",
+            bpm = 128f,
+            energy = 0.85f,
+            brightness = 0.55f,
+            punch = 0.82f
+        )
+
+        val queue = VibeQueueEngine.buildPresetQueue(
+            preset = VibePreset.LATE_NIGHT,
+            pool = chillTracks + hotTrack,
+            maxTracks = 35
+        )
+
+        assertEquals(12, queue.size, "Expected queue to stop after quality minTracks, queue=$queue")
+        assertTrue("bassHeavyHot" !in queue, "Hot track should be excluded from LATE_NIGHT, queue=$queue")
+        assertEquals(chillTracks.map { it.songId }.toSet(), queue.toSet())
+    }
+
+    @Test
+    fun `dark mellow seed keeps mellow matches ahead of bright pop and stops before mismatched padding`() {
+        val seed = track(
+            id = "seed",
+            artist = "Seed Artist",
+            bpm = 88f,
+            energy = 0.26f,
+            brightness = 0.18f,
+            punch = 0.42f
+        )
+        val mellowTracks = (0 until 11).map { index ->
+            track(
+                id = "mellow$index",
+                bpm = 88f + index,
+                energy = 0.26f + index * 0.002f,
+                brightness = 0.18f + index * 0.002f,
+                punch = 0.42f + index * 0.002f
+            )
+        }
+        val brightPopTracks = (0 until 3).map { index ->
+            track(
+                id = "pop$index",
+                bpm = 126f + index,
+                energy = 0.82f,
+                brightness = 0.74f,
+                punch = 0.84f
+            )
+        }
+
+        val queue = VibeQueueEngine.buildSeedQueue(
+            seed = seed,
+            pool = mellowTracks + brightPopTracks,
+            maxTracks = 35
+        )
+
+        assertEquals("seed", queue.first())
+        assertEquals(12, queue.size, "Expected seed plus 11 mellow tracks without mismatched padding, queue=$queue")
+        assertEquals(setOf("seed") + mellowTracks.map { it.songId }.toSet(), queue.toSet())
+
+        assertTrue(brightPopTracks.none { it.songId in queue }, "Bright pop tracks should not pad dark seed queue, queue=$queue")
+        val lastMellowIndex = queue.indexOfLast { it.startsWith("mellow") }
+        assertTrue(lastMellowIndex < queue.size, "Mellow tracks should rank ahead of pop tracks, queue=$queue")
+    }
+
+    @Test
+    fun `selection seed and excluded first song rotate preset opener`() {
+        val pool = (0 until 6).map { index ->
+            track(
+                id = "v$index",
+                bpm = 104f,
+                energy = 0.62f,
+                brightness = 0.55f,
+                punch = 0.62f
+            )
+        }
+
+        val deterministic = VibeQueueEngine.buildPresetQueue(
+            preset = VibePreset.GROOVE,
+            pool = pool,
+            maxTracks = 10
+        )
+        assertEquals(6, deterministic.size)
+        val defaultOpener = deterministic.first()
+
+        val rotatedOpeners = (1L..40L).map { seed ->
+            VibeQueueEngine.buildPresetQueue(
+                preset = VibePreset.GROOVE,
+                pool = pool,
+                maxTracks = 10,
+                selectionSeed = seed
+            ).first()
+        }.toSet()
+        assertTrue(
+            rotatedOpeners.size > 1 || rotatedOpeners.first() != defaultOpener,
+            "Expected selectionSeed to rotate opening track, openers=$rotatedOpeners default=$defaultOpener"
+        )
+
+        val excludedQueue = VibeQueueEngine.buildPresetQueue(
+            preset = VibePreset.GROOVE,
+            pool = pool,
+            maxTracks = 10,
+            selectionSeed = 1L,
+            excludeFirstSongId = defaultOpener
+        )
+        assertEquals(6, excludedQueue.size)
+        assertTrue(
+            excludedQueue.first() != defaultOpener,
+            "Expected excludeFirstSongId to avoid $defaultOpener, queue=$excludedQueue"
+        )
+    }
 }
