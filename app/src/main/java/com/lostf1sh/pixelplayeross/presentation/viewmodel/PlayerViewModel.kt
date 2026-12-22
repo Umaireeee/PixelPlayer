@@ -71,6 +71,7 @@ import com.lostf1sh.pixelplayeross.utils.SearchPlaybackQueue
 import com.lostf1sh.pixelplayeross.data.repository.LyricsSearchResult
 import com.lostf1sh.pixelplayeross.data.repository.MusicRepository
 import com.lostf1sh.pixelplayeross.dj.data.analysis.DjAnalysisRepository
+import com.lostf1sh.pixelplayeross.dj.data.semantic.DjSemanticRepository
 import com.lostf1sh.pixelplayeross.dj.domain.DJ_ANALYSIS_VERSION
 import com.lostf1sh.pixelplayeross.dj.domain.TrackVibeCandidate
 import com.lostf1sh.pixelplayeross.dj.domain.VibePreset
@@ -324,7 +325,8 @@ class PlayerViewModel @Inject constructor(
     private val sessionToken: SessionToken,
     private val mediaControllerFactory: com.lostf1sh.pixelplayeross.data.media.MediaControllerFactory,
     private val dispatchers: DispatcherProvider,
-    private val djAnalysisRepository: DjAnalysisRepository
+    private val djAnalysisRepository: DjAnalysisRepository,
+    private val djSemanticRepository: DjSemanticRepository
 ) : ViewModel() {
 
     private val _playerUiState = MutableStateFlow(PlayerUiState())
@@ -3157,6 +3159,8 @@ class PlayerViewModel @Inject constructor(
         val profiles = djAnalysisRepository
             .getProfilesForSongs(songsById.keys.toList())
             .toMutableMap()
+        val semanticProfiles = djSemanticRepository
+            .getSemanticProfilesForSongs(songsById.keys.toList())
 
         val seedProfile = profiles[seedSong.id]
         if (seedProfile == null || seedProfile.analysisVersion < DJ_ANALYSIS_VERSION) {
@@ -3182,17 +3186,32 @@ class PlayerViewModel @Inject constructor(
         }
         val pool = songsById.values.mapNotNull { song ->
             val profile = freshProfiles[song.id] ?: return@mapNotNull null
-            profile.toVibeCandidate(artist = song.artist, title = song.title)
+            profile.toVibeCandidate(
+                artist = song.artist,
+                title = song.title,
+                semantic = semanticProfiles[song.id]
+            )
         }
+        val seedSemantic = semanticProfiles[seedSong.id]
         val seedCandidate = freshProfiles[seedSong.id]
-            ?.toVibeCandidate(artist = seedSong.artist, title = seedSong.title)
+            ?.toVibeCandidate(artist = seedSong.artist, title = seedSong.title, semantic = seedSemantic)
             ?: profiles[seedSong.id]
-                ?.toVibeCandidate(artist = seedSong.artist, title = seedSong.title)
+                ?.toVibeCandidate(artist = seedSong.artist, title = seedSong.title, semantic = seedSemantic)
             ?: TrackVibeCandidate(
                 songId = seedSong.id,
-                artist = seedSong.artist,
-                title = seedSong.title,
-                durationMs = seedSong.duration
+                artist = seedSemantic?.cleanArtist?.takeIf { it.isNotBlank() } ?: seedSong.artist,
+                title = seedSemantic?.cleanTitle?.takeIf { it.isNotBlank() } ?: seedSong.title,
+                durationMs = seedSong.duration,
+                hasSemantic = seedSemantic != null,
+                language = seedSemantic?.language.orEmpty(),
+                genre = seedSemantic?.genre.orEmpty(),
+                subgenre = seedSemantic?.subgenre.orEmpty(),
+                moodTags = seedSemantic?.moodTags.orEmpty(),
+                isMusicTrack = seedSemantic?.isMusicTrack ?: true,
+                lateNightScore = seedSemantic?.lateNightScore ?: 0.5f,
+                focusScore = seedSemantic?.focusScore ?: 0.5f,
+                grooveScore = seedSemantic?.grooveScore ?: 0.5f,
+                peakScore = seedSemantic?.peakScore ?: 0.5f
             )
 
         val orderedIds = VibeQueueEngine.buildSeedQueue(seedCandidate, pool, maxTracks)
@@ -3220,6 +3239,8 @@ class PlayerViewModel @Inject constructor(
         val localSongs = djAnalysisRepository.getLocalSongs()
         val songsById = localSongs.associateBy { it.id }
         val profiles = djAnalysisRepository.getProfilesForSongs(songsById.keys.toList())
+        val semanticProfiles = djSemanticRepository
+            .getSemanticProfilesForSongs(songsById.keys.toList())
 
         val staleOrMissingIds = songsById.values
             .filter { song ->
@@ -3235,7 +3256,11 @@ class PlayerViewModel @Inject constructor(
             val profile = profiles[song.id]
                 ?.takeIf { it.analysisVersion >= DJ_ANALYSIS_VERSION }
                 ?: return@mapNotNull null
-            profile.toVibeCandidate(artist = song.artist, title = song.title)
+            profile.toVibeCandidate(
+                artist = song.artist,
+                title = song.title,
+                semantic = semanticProfiles[song.id]
+            )
         }
         val orderedIds = VibeQueueEngine.buildPresetQueue(
             preset = preset,

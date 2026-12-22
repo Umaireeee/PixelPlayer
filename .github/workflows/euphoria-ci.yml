@@ -14,6 +14,9 @@ concurrency:
   group: euphoria-ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx6144m -XX:MaxMetaspaceSize=1024m -XX:+UseG1GC -XX:+ParallelRefParsingEnabled"
+
 jobs:
   test-dj:
     runs-on: ubuntu-latest
@@ -24,14 +27,29 @@ jobs:
           distribution: temurin
           java-version: 21
       - uses: gradle/actions/setup-gradle@v6.2.0
+        with:
+          cache-read-only: false
       - run: chmod +x gradlew
       - name: Run DJ Unit Tests
         run: ./gradlew :app:testDebugUnitTest --tests "com.lostf1sh.pixelplayeross.dj.*" --build-cache --console=plain
       - name: Print Failure Details
         if: failure()
         run: grep -rn "<failure" -A 10 app/build/test-results/testDebugUnitTest/ || true
+
+  build-apk:
+    if: inputs.build_apk == true || contains(github.event.head_commit.message, '[apk]')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v6.2.0
+        with:
+          cache-read-only: false
+      - run: chmod +x gradlew
       - name: Build arm64 Release APK
-        if: ${{ inputs.build_apk == true || contains(github.event.head_commit.message, '[apk]') }}
         run: >
           ./gradlew :app:assembleRelease
           -Ppixelplayer.enableAbiSplits=true
@@ -39,7 +57,6 @@ jobs:
           --build-cache
           --console=plain
       - name: Sign arm64 Release APK
-        if: ${{ inputs.build_apk == true || contains(github.event.head_commit.message, '[apk]') }}
         env:
           RELEASE_KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_B64 }}
           RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
@@ -70,8 +87,8 @@ jobs:
           "$BUILD_TOOLS/apksigner" verify --verbose "dist-apk/Euphoria-PixelPlayer-arm64-release.apk"
           rm -f /tmp/euphoria.jks
       - name: Upload Release APK
-        if: ${{ inputs.build_apk == true || contains(github.event.head_commit.message, '[apk]') }}
         uses: actions/upload-artifact@v7.0.1
         with:
           name: euphoria-arm64-release-apk
           path: dist-apk/Euphoria-PixelPlayer-arm64-release.apk
+          compression-level: 0

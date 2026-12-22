@@ -187,6 +187,8 @@ import com.lostf1sh.pixelplayeross.presentation.model.SettingsCategory
 import com.lostf1sh.pixelplayeross.presentation.navigation.Screen
 import com.lostf1sh.pixelplayeross.presentation.settings.icons.AppIconSelectorItem
 import com.lostf1sh.pixelplayeross.presentation.settings.search.settingHighlight
+import com.lostf1sh.pixelplayeross.dj.presentation.AiVibeTaggingCard
+import com.lostf1sh.pixelplayeross.dj.presentation.DjSemanticSettingsViewModel
 import com.lostf1sh.pixelplayeross.presentation.viewmodel.LyricsRefreshProgress
 import com.lostf1sh.pixelplayeross.presentation.viewmodel.M3uSyncViewModel
 import com.lostf1sh.pixelplayeross.presentation.viewmodel.PlayerViewModel
@@ -214,6 +216,7 @@ fun SettingsCategoryScreen(
     m3uSyncViewModel: M3uSyncViewModel = hiltViewModel(),
     statsViewModel: com.lostf1sh.pixelplayeross.presentation.viewmodel.StatsViewModel = hiltViewModel(),
     smartMixViewModel: SmartMixViewModel = hiltViewModel(),
+    djSemanticSettingsViewModel: DjSemanticSettingsViewModel = hiltViewModel(),
     onBackClick: () -> Unit
 ) {
     val category = SettingsCategory.fromId(categoryId) ?: return
@@ -542,6 +545,10 @@ fun SettingsCategoryScreen(
                                     modifier = Modifier.settingHighlight("item_library_find_duplicates", highlightKey),
                                     onClick = { navController.navigateSafely(Screen.Duplicates.createRoute()) }
                                 )
+                            }
+
+                            SettingsSubsection(title = "Euphoria DJ") {
+                                AiVibeTaggingCard(viewModel = djSemanticSettingsViewModel)
                             }
 
                             SettingsSubsection(title = stringResource(R.string.setcat_m3u_sync_section)) {

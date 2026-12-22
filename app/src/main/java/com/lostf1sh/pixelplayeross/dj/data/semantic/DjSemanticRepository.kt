@@ -85,8 +85,18 @@ class DjSemanticRepository @Inject constructor(
             workFlow
         ) { config, cachedCount, workInfos ->
             val latest = workInfos.maxByOrNull { it.generation }
-            val done = latest?.progress?.getInt(SemanticEnrichmentWorker.PROGRESS_DONE, 0) ?: 0
-            val total = latest?.progress?.getInt(SemanticEnrichmentWorker.PROGRESS_TOTAL, 0) ?: 0
+            val isTerminal = latest?.state == WorkInfo.State.SUCCEEDED ||
+                latest?.state == WorkInfo.State.FAILED
+            val done = if (isTerminal) {
+                latest?.outputData?.getInt(SemanticEnrichmentWorker.PROGRESS_DONE, 0) ?: 0
+            } else {
+                latest?.progress?.getInt(SemanticEnrichmentWorker.PROGRESS_DONE, 0) ?: 0
+            }
+            val total = if (isTerminal) {
+                latest?.outputData?.getInt(SemanticEnrichmentWorker.PROGRESS_TOTAL, 0) ?: 0
+            } else {
+                latest?.progress?.getInt(SemanticEnrichmentWorker.PROGRESS_TOTAL, 0) ?: 0
+            }
             val status = when (latest?.state) {
                 WorkInfo.State.ENQUEUED -> SemanticScanStatus.ENQUEUED
                 WorkInfo.State.RUNNING -> SemanticScanStatus.RUNNING
