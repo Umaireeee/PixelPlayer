@@ -1,0 +1,386 @@
+package com.lostf1sh.pixelplayeross.dj.data.analysis
+
+import android.content.Context
+import android.media.AudioFormat
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.net.Uri
+import dagger.hilt.android.qualifiers.ApplicationContext
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import javax.inject.Inject
+import javax.inject.Singleton
+import kotlin.math.ceil
+import kotlin.math.min
+
+/**
+ * PCM captured from a single local track, already downmixed to mono and decimated to <= 22050 Hz.
+ * Decoding is capped at the first four minutes so peak RAM stays roughly ~20MB per track.
+ */
+data class DecodedMonoPcm(
+    val samples: FloatArray,
+    val sampleRate: Int,
+    val durationMs: Long
+)
+
+/**
+ * Android MediaExtractor + MediaCodec based decoder used by offline track analysis.
+ * Returns null gracefully for unsupported, corrupt, or unreadable local media.
+ */
+@Singleton
+class AndroidPcmDecoder @Inject constructor(
+    @ApplicationContext private val context: Context
+) {
+
+    fun decode(uriOrPath: String): DecodedMonoPcm? {
+        if (uriOrPath.isBlank()) return null
+        val extractor = MediaExtractor()
+        var codec: MediaCodec? = null
+        try {
+            if (!openExtractor(extractor, uriOrPath)) return null
+
+            val trackIndex = findAudioTrack(extractor)
+            if (trackIndex < 0) return null
+            extractor.selectTrack(trackIndex)
+
+            val inputFormat = extractor.getTrackFormat(trackIndex)
+            val mime = inputFormat.getString(MediaFormat.KEY_MIME) ?: return null
+
+            var sourceSampleRate = inputFormat.intOrDefault(
+                MediaFormat.KEY_SAMPLE_RATE,
+                DEFAULT_SAMPLE_RATE
+            ).coerceAtLeast(1)
+            var channelCount = inputFormat.intOrDefault(
+                MediaFormat.KEY_CHANNEL_COUNT,
+                1
+            ).coerceAtLeast(1)
+
+            var decimationFactor = ceil(sourceSampleRate.toDouble() / MAX_OUTPUT_SAMPLE_RATE)
+                .toInt()
+                .coerceAtLeast(1)
+            var outputSampleRate = (sourceSampleRate / decimationFactor).coerceAtLeast(1)
+            var maxOutputSamples = maxSamplesFor(outputSampleRate)
+
+            codec = MediaCodec.createDecoderByType(mime)
+            codec.configure(inputFormat, null, null, 0)
+            codec.start()
+
+            val initialCapacity = min(
+                maxOutputSamples,
+                (outputSampleRate.toLong() * INITIAL_SECONDS_CAPACITY).toInt().coerceAtLeast(1024)
+            )
+            val accumulator = FloatAccumulator(initialCapacity)
+            val downsampler = PcmDownsampler(decimationFactor, accumulator, maxOutputSamples)
+            val bufferInfo = MediaCodec.BufferInfo()
+
+            var inputDone = false
+            var outputDone = false
+            var pcmEncoding = AudioFormat.ENCODING_PCM_16BIT
+            var idleLoops = 0
+
+            while (!outputDone && accumulator.size < maxOutputSamples) {
+                var progressed = false
+
+                if (!inputDone) {
+                    val inputIndex = codec.dequeueInputBuffer(DEQUEUE_TIMEOUT_US)
+                    if (inputIndex >= 0) {
+                        val inputBuffer = codec.getInputBuffer(inputIndex)
+                        if (inputBuffer == null) {
+                            codec.queueInputBuffer(
+                                inputIndex,
+                                0,
+                                0,
+                                0L,
+                                MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                            )
+                            inputDone = true
+                        } else {
+                            inputBuffer.clear()
+                            val sampleSize = extractor.readSampleData(inputBuffer, 0)
+                            if (sampleSize < 0) {
+                                codec.queueInputBuffer(
+                                    inputIndex,
+                                    0,
+                                    0,
+                                    0L,
+                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                                )
+                                inputDone = true
+                            } else {
+                                val presentationTimeUs = extractor.sampleTime.coerceAtLeast(0L)
+                                codec.queueInputBuffer(
+                                    inputIndex,
+                                    0,
+                                    sampleSize,
+                                    presentationTimeUs,
+                                    0
+                                )
+                                extractor.advance()
+                            }
+                        }
+                        progressed = true
+                    }
+                }
+
+                val outputIndex = codec.dequeueOutputBuffer(bufferInfo, DEQUEUE_TIMEOUT_US)
+                when {
+                    outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        val outputFormat = codec.outputFormat
+                        val outRate = outputFormat.intOrDefault(
+                            MediaFormat.KEY_SAMPLE_RATE,
+                            sourceSampleRate
+                        ).coerceAtLeast(1)
+                        channelCount = outputFormat.intOrDefault(
+                            MediaFormat.KEY_CHANNEL_COUNT,
+                            channelCount
+                        ).coerceAtLeast(1)
+                        pcmEncoding = if (outputFormat.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                            outputFormat.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                        } else {
+                            AudioFormat.ENCODING_PCM_16BIT
+                        }
+                        if (outRate != sourceSampleRate) {
+                            sourceSampleRate = outRate
+                            decimationFactor = ceil(
+                                outRate.toDouble() / MAX_OUTPUT_SAMPLE_RATE
+                            ).toInt().coerceAtLeast(1)
+                            outputSampleRate = (outRate / decimationFactor).coerceAtLeast(1)
+                            maxOutputSamples = maxSamplesFor(outputSampleRate)
+                            downsampler.configure(decimationFactor, maxOutputSamples)
+                        }
+                        progressed = true
+                    }
+
+                    outputIndex >= 0 -> {
+                        val outputBuffer = codec.getOutputBuffer(outputIndex)
+                        if (outputBuffer != null && bufferInfo.size > 0) {
+                            val offset = bufferInfo.offset.coerceAtLeast(0)
+                            val size = bufferInfo.size.coerceAtLeast(0)
+                            val limit = (offset + size).coerceAtMost(outputBuffer.capacity())
+                            if (limit > offset) {
+                                outputBuffer.position(offset)
+                                outputBuffer.limit(limit)
+                                appendPcm(
+                                    buffer = outputBuffer,
+                                    encoding = pcmEncoding,
+                                    channels = channelCount,
+                                    downsampler = downsampler
+                                )
+                            }
+                        }
+                        codec.releaseOutputBuffer(outputIndex, false)
+                        if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                            outputDone = true
+                        }
+                        progressed = true
+                    }
+
+                    outputIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> {
+                        // Keep draining; handled by the idle loop guard below.
+                    }
+                }
+
+                if (accumulator.size >= maxOutputSamples) break
+
+                if (progressed) {
+                    idleLoops = 0
+                } else {
+                    idleLoops++
+                    if (inputDone && idleLoops >= MAX_IDLE_LOOPS) {
+                        outputDone = true
+                    } else if (!inputDone && idleLoops >= MAX_IDLE_LOOPS) {
+                        // Extractor/codec stopped making progress; bail out safely.
+                        break
+                    }
+                }
+            }
+
+            if (accumulator.size == 0) return null
+            val samples = accumulator.toArray()
+            val decodedDurationMs = (samples.size.toLong() * 1000L / outputSampleRate)
+                .coerceAtMost(MAX_DURATION_MS)
+            return DecodedMonoPcm(
+                samples = samples,
+                sampleRate = outputSampleRate,
+                durationMs = decodedDurationMs
+            )
+        } catch (_: Throwable) {
+            return null
+        } finally {
+            codec?.let { activeCodec ->
+                runCatching { activeCodec.stop() }
+                runCatching { activeCodec.release() }
+            }
+            runCatching { extractor.release() }
+        }
+    }
+
+    private fun openExtractor(extractor: MediaExtractor, uriOrPath: String): Boolean {
+        return runCatching {
+            when {
+                uriOrPath.startsWith("content://") ||
+                    uriOrPath.startsWith("android.resource://") -> {
+                    extractor.setDataSource(context, Uri.parse(uriOrPath), null)
+                }
+
+                uriOrPath.startsWith("file://") -> {
+                    val path = Uri.parse(uriOrPath).path
+                    if (path.isNullOrBlank()) return@runCatching false
+                    extractor.setDataSource(path)
+                }
+
+                uriOrPath.contains("://") -> {
+                    extractor.setDataSource(context, Uri.parse(uriOrPath), null)
+                }
+
+                else -> {
+                    val file = File(uriOrPath)
+                    if (file.exists()) {
+                        extractor.setDataSource(uriOrPath)
+                    } else {
+                        val uri = Uri.parse(uriOrPath)
+                        if (uri.scheme != null) {
+                            extractor.setDataSource(context, uri, null)
+                        } else {
+                            return@runCatching false
+                        }
+                    }
+                }
+            }
+            true
+        }.getOrDefault(false)
+    }
+
+    private fun findAudioTrack(extractor: MediaExtractor): Int {
+        for (i in 0 until extractor.trackCount) {
+            val format = extractor.getTrackFormat(i)
+            val mime = format.getString(MediaFormat.KEY_MIME) ?: continue
+            if (mime.startsWith("audio/")) return i
+        }
+        return -1
+    }
+
+    private fun appendPcm(
+        buffer: ByteBuffer,
+        encoding: Int,
+        channels: Int,
+        downsampler: PcmDownsampler
+    ) {
+        val safeChannels = channels.coerceAtLeast(1)
+        when (encoding) {
+            AudioFormat.ENCODING_PCM_FLOAT -> {
+                buffer.order(ByteOrder.LITTLE_ENDIAN)
+                val frameBytes = 4 * safeChannels
+                val frames = buffer.remaining() / frameBytes
+                for (frame in 0 until frames) {
+                    var sum = 0f
+                    for (c in 0 until safeChannels) {
+                        sum += buffer.float
+                    }
+                    downsampler.pushMono(sum / safeChannels)
+                    if (downsampler.isFull) return
+                }
+            }
+
+            AudioFormat.ENCODING_PCM_8BIT -> {
+                val frames = buffer.remaining() / safeChannels
+                for (frame in 0 until frames) {
+                    var sum = 0f
+                    for (c in 0 until safeChannels) {
+                        val unsigned = buffer.get().toInt() and 0xFF
+                        sum += (unsigned - 128) / 128f
+                    }
+                    downsampler.pushMono(sum / safeChannels)
+                    if (downsampler.isFull) return
+                }
+            }
+
+            else -> {
+                buffer.order(ByteOrder.LITTLE_ENDIAN)
+                val frameBytes = 2 * safeChannels
+                val frames = buffer.remaining() / frameBytes
+                for (frame in 0 until frames) {
+                    var sum = 0f
+                    for (c in 0 until safeChannels) {
+                        sum += buffer.short.toFloat() / 32768f
+                    }
+                    downsampler.pushMono(sum / safeChannels)
+                    if (downsampler.isFull) return
+                }
+            }
+        }
+    }
+
+    private fun maxSamplesFor(outputSampleRate: Int): Int {
+        val rate = outputSampleRate.coerceAtLeast(1)
+        return ((MAX_DURATION_MS * rate) / 1000L).coerceAtLeast(1L).toInt()
+    }
+
+    private fun MediaFormat.intOrDefault(key: String, default: Int): Int {
+        if (!containsKey(key)) return default
+        return runCatching { getInteger(key) }.getOrDefault(default)
+    }
+
+    private class PcmDownsampler(
+        initialFactor: Int,
+        private val accumulator: FloatAccumulator,
+        initialMaxSamples: Int
+    ) {
+        private var factor = initialFactor.coerceAtLeast(1)
+        private var maxSamples = initialMaxSamples.coerceAtLeast(1)
+        private var counter = 0
+        private var frameSum = 0f
+
+        val isFull: Boolean
+            get() = accumulator.size >= maxSamples
+
+        fun configure(newFactor: Int, newMaxSamples: Int) {
+            val safeFactor = newFactor.coerceAtLeast(1)
+            if (safeFactor != factor) {
+                factor = safeFactor
+                counter = 0
+                frameSum = 0f
+            }
+            maxSamples = newMaxSamples.coerceAtLeast(1)
+        }
+
+        fun pushMono(sample: Float) {
+            if (isFull) return
+            val safeSample = if (sample.isFinite()) sample else 0f
+            frameSum += safeSample
+            counter++
+            if (counter >= factor) {
+                accumulator.add(frameSum / factor)
+                frameSum = 0f
+                counter = 0
+            }
+        }
+    }
+
+    private class FloatAccumulator(initialCapacity: Int) {
+        private var data = FloatArray(initialCapacity.coerceAtLeast(16))
+        var size = 0
+            private set
+
+        fun add(value: Float) {
+            if (size >= data.size) {
+                val grown = data.size + (data.size shr 1) + 16
+                data = data.copyOf(grown)
+            }
+            data[size++] = value
+        }
+
+        fun toArray(): FloatArray = data.copyOf(size)
+    }
+
+    private companion object {
+        const val MAX_OUTPUT_SAMPLE_RATE = 22_050
+        const val DEFAULT_SAMPLE_RATE = 44_100
+        const val MAX_DURATION_MS = 4L * 60L * 1000L
+        const val INITIAL_SECONDS_CAPACITY = 20
+        const val DEQUEUE_TIMEOUT_US = 10_000L
+        const val MAX_IDLE_LOOPS = 500
+    }
+}

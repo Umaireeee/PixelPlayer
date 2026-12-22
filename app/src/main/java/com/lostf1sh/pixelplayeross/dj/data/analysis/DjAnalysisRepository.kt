@@ -1,0 +1,190 @@
+package com.lostf1sh.pixelplayeross.dj.data.analysis
+
+import android.content.Context
+import androidx.work.WorkManager
+import com.lostf1sh.pixelplayeross.data.model.Song
+import com.lostf1sh.pixelplayeross.data.repository.MusicRepository
+import com.lostf1sh.pixelplayeross.dj.data.db.TrackAnalysisDao
+import com.lostf1sh.pixelplayeross.dj.data.db.TrackAnalysisEntity
+import com.lostf1sh.pixelplayeross.dj.domain.CamelotKey
+import com.lostf1sh.pixelplayeross.dj.domain.TrackAudioProfile
+import com.lostf1sh.pixelplayeross.dj.dsp.PcmTrackAnalyzer
+import dagger.hilt.android.qualifiers.ApplicationContext
+import java.io.File
+import javax.inject.Inject
+import javax.inject.Singleton
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
+
+/**
+ * Single entry point for cached track analysis profiles, on-demand analysis, and the
+ * background WorkManager scan. All data is stored in the isolated Euphoria DJ database.
+ */
+@Singleton
+class DjAnalysisRepository @Inject constructor(
+    private val trackAnalysisDao: TrackAnalysisDao,
+    private val musicRepository: MusicRepository,
+    private val pcmDecoder: AndroidPcmDecoder,
+    private val pcmTrackAnalyzer: PcmTrackAnalyzer,
+    @ApplicationContext private val context: Context
+) {
+
+    fun observeProfiles(): Flow<List<TrackAudioProfile>> {
+        return trackAnalysisDao.observeAll().map { entities ->
+            entities.map { it.toDomainProfile() }
+        }
+    }
+
+    suspend fun getProfilesForSongs(songIds: List<String>): Map<String, TrackAudioProfile> {
+        if (songIds.isEmpty()) return emptyMap()
+        return trackAnalysisDao.getBySongIds(songIds.distinct())
+            .associate { entity -> entity.songId to entity.toDomainProfile() }
+    }
+
+    suspend fun analyzeSongNow(
+        songId: String,
+        uriOrPath: String,
+        durationMs: Long
+    ): TrackAudioProfile? = withContext(Dispatchers.Default) {
+        if (songId.isBlank() || uriOrPath.isBlank()) return@withContext null
+        val decoded = pcmDecoder.decode(uriOrPath) ?: return@withContext null
+        val effectiveDurationMs = if (durationMs > 0L) durationMs else decoded.durationMs
+        val analysis = pcmTrackAnalyzer.analyze(
+            monoPcm = decoded.samples,
+            sampleRate = decoded.sampleRate,
+            durationMs = effectiveDurationMs
+        )
+
+        val existing = trackAnalysisDao.getBySongId(songId)
+        val preserveOverride = existing?.isUserOverridden == true
+        val entity = TrackAnalysisEntity(
+            songId = songId,
+            fileHash = computeFileHash(durationMs, uriOrPath),
+            bpm = if (preserveOverride) existing?.bpm ?: analysis.bpm else analysis.bpm,
+            camelotKey = if (preserveOverride) {
+                existing?.camelotKey
+            } else {
+                analysis.camelotKey?.label
+            },
+            energy = analysis.energy,
+            lufs = analysis.lufs,
+            durationMs = effectiveDurationMs,
+            introEndMs = analysis.introEndMs,
+            outroStartMs = analysis.outroStartMs,
+            peakDropMs = analysis.peakDropMs,
+            waveformPeaksCsv = analysis.waveformPeaks.joinToString(","),
+            analyzedAtMs = System.currentTimeMillis(),
+            isUserOverridden = preserveOverride
+        )
+        trackAnalysisDao.upsert(entity)
+        entity.toDomainProfile()
+    }
+
+    fun triggerBackgroundScan() {
+        TrackAnalysisWorker.enqueue(WorkManager.getInstance(context))
+    }
+
+    suspend fun saveManualBpmOrKeyOverride(
+        songId: String,
+        bpm: Float?,
+        key: CamelotKey?
+    ) {
+        if (songId.isBlank()) return
+        val existing = trackAnalysisDao.getBySongId(songId)
+        val now = System.currentTimeMillis()
+        val updated = if (existing != null) {
+            existing.copy(
+                bpm = bpm ?: existing.bpm,
+                camelotKey = key?.label ?: existing.camelotKey,
+                isUserOverridden = true,
+                analyzedAtMs = now
+            )
+        } else {
+            TrackAnalysisEntity(
+                songId = songId,
+                fileHash = "",
+                bpm = bpm ?: 0f,
+                camelotKey = key?.label,
+                energy = 0f,
+                lufs = DEFAULT_LUFS,
+                durationMs = 0L,
+                introEndMs = 0L,
+                outroStartMs = 0L,
+                peakDropMs = 0L,
+                waveformPeaksCsv = "",
+                analyzedAtMs = now,
+                isUserOverridden = true
+            )
+        }
+        trackAnalysisDao.upsert(updated)
+    }
+
+    /**
+     * Local, decodable library songs for the background analysis worker.
+     */
+    suspend fun getLocalSongs(): List<Song> {
+        return musicRepository.getAllSongsOnce().filter { song ->
+            val uri = song.contentUriString
+            val isCloud = uri.startsWith("navidrome://") || uri.startsWith("jellyfin://")
+            !isCloud && (uri.isNotBlank() || song.path.isNotBlank())
+        }
+    }
+
+    /**
+     * True when the cached analysis was produced for this exact file revision.
+     */
+    suspend fun isAnalysisFresh(
+        songId: String,
+        uriOrPath: String,
+        durationMs: Long
+    ): Boolean {
+        val existing = trackAnalysisDao.getBySongId(songId) ?: return false
+        return existing.fileHash == computeFileHash(durationMs, uriOrPath)
+    }
+
+    /**
+     * Stable cache key based on duration plus local file size or URI/path hash.
+     */
+    fun computeFileHash(durationMs: Long, uriOrPath: String): String {
+        val pathCandidate = when {
+            uriOrPath.startsWith("file://") -> uriOrPath.removePrefix("file://")
+            uriOrPath.startsWith("/") -> uriOrPath
+            else -> null
+        }
+        val fileSizeOrPath: Any = if (pathCandidate != null) {
+            val file = File(pathCandidate)
+            if (file.exists()) file.length() else pathCandidate
+        } else {
+            uriOrPath
+        }
+        return "${durationMs}_${fileSizeOrPath.hashCode()}"
+    }
+
+    private fun TrackAnalysisEntity.toDomainProfile(): TrackAudioProfile {
+        return TrackAudioProfile(
+            songId = songId,
+            bpm = bpm,
+            camelotKey = CamelotKey.parse(camelotKey),
+            energy = energy,
+            lufs = lufs,
+            durationMs = durationMs,
+            introEndMs = introEndMs,
+            outroStartMs = outroStartMs,
+            peakDropMs = peakDropMs,
+            waveformPeaks = parseWaveformPeaks(waveformPeaksCsv)
+        )
+    }
+
+    private fun parseWaveformPeaks(csv: String): List<Float> {
+        if (csv.isBlank()) return emptyList()
+        return csv.split(',').mapNotNull { token ->
+            token.trim().toFloatOrNull()?.takeIf { it.isFinite() }
+        }
+    }
+
+    private companion object {
+        const val DEFAULT_LUFS = -14f
+    }
+}

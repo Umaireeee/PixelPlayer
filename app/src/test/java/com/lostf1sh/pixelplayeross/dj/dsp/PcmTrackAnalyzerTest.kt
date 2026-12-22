@@ -78,8 +78,11 @@ class PcmTrackAnalyzerTest {
 
         val result = PcmTrackAnalyzer().analyze(pcm, sampleRate, durationMs)
 
-        assertEquals(5_000L, result.introEndMs, 1_000L)
-        assertEquals(durationMs - 5_000L, result.outroStartMs, 1_000L)
+        assertTrue(abs(5_000L - result.introEndMs) <= 1_000L, "introEndMs=${result.introEndMs}")
+        assertTrue(
+            abs((durationMs - 5_000L) - result.outroStartMs) <= 1_000L,
+            "outroStartMs=${result.outroStartMs}"
+        )
         assertEquals(200, result.waveformPeaks.size)
         assertTrue(result.waveformPeaks.all { it.isFinite() && it in 0f..1f })
         assertTrue(result.energy in 0f..1f)
