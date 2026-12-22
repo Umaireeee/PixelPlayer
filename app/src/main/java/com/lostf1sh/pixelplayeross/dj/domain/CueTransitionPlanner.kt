@@ -30,6 +30,9 @@ object CueTransitionPlanner {
     private const val MAX_INCOMING_LEAD_TRIM_MS = 12_000L
     private const val MAX_FADE_MS = 12_000L
     private const val BEATS_PER_BAR = 4
+    const val TARGET_LUFS = -14.0f
+    private const val MAX_LUFS_ATTENUATION_DB = -6.0f
+    private const val LUFS_DEADBAND_DB = -0.3f
 
     fun plan(
         outgoing: TrackAudioProfile?,
@@ -83,7 +86,7 @@ object CueTransitionPlanner {
             fadeMs >= 2_500L
 
         val incomingGainScale = if (lufsMatchEnabled) {
-            computeIncomingGainScale(outgoing?.lufs, incoming?.lufs)
+            computeTargetGainScale(incoming?.lufs)
         } else {
             null
         }
@@ -191,13 +194,12 @@ object CueTransitionPlanner {
         return leadIn.coerceIn(0L, MAX_INCOMING_LEAD_TRIM_MS)
     }
 
-    internal fun computeIncomingGainScale(outgoingLufs: Float?, incomingLufs: Float?): Float? {
-        if (outgoingLufs == null || incomingLufs == null) return null
-        if (!outgoingLufs.isFinite() || !incomingLufs.isFinite()) return null
-        if (outgoingLufs !in -35f..-2f || incomingLufs !in -35f..-2f) return null
+    fun computeTargetGainScale(trackLufs: Float?): Float? {
+        if (trackLufs == null || !trackLufs.isFinite()) return null
+        if (trackLufs !in -35f..-2f) return null
 
-        val deltaDb = (outgoingLufs - incomingLufs).coerceIn(-6f, 0f)
-        if (deltaDb >= -0.3f) return null
+        val deltaDb = (TARGET_LUFS - trackLufs).coerceIn(MAX_LUFS_ATTENUATION_DB, 0f)
+        if (deltaDb >= LUFS_DEADBAND_DB) return null
         return 10f.pow(deltaDb / 20f).coerceIn(0.50f, 1.0f)
     }
 

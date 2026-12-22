@@ -815,6 +815,8 @@ class DualPlayerEngine @Inject constructor(
     /** Last offload enablement applied to each player, to avoid redundant live sink resets. */
     private val appliedOffloadEnabled = java.util.WeakHashMap<ExoPlayer, Boolean>()
     private val bassSwapProcessors = java.util.WeakHashMap<ExoPlayer, DjBassSwapAudioProcessor>()
+    private var masterLufsGainScale: Float = 1f
+    private var auxiliaryLufsGainScale: Float = 1f
     private var lastPlayWhenReadyAtMs: Long = 0L
     private var lastPlayingAtMs: Long = 0L
     private var lastSeekAtMs: Long = 0L
@@ -1243,6 +1245,7 @@ class DualPlayerEngine @Inject constructor(
 
         builtOutputMode = effectiveAudioOutputMode
         playerA = buildPlayer()
+        bassSwapProcessors[playerA]?.targetGainScale = masterLufsGainScale
 
         addMasterPlayerListeners(playerA)
 
@@ -1484,6 +1487,7 @@ class DualPlayerEngine @Inject constructor(
 
         builtOutputMode = effectiveAudioOutputMode
         playerA = buildPlayer()
+        bassSwapProcessors[playerA]?.targetGainScale = masterLufsGainScale
 
         addMasterPlayerListeners(playerA)
         playerA.volume = state.volume
@@ -2222,6 +2226,9 @@ class DualPlayerEngine @Inject constructor(
             }
             val resolvedItem = resolveMediaItem(mediaItem)
             val auxiliaryPlayer = getOrCreateAuxiliaryPlayer()
+            auxiliaryLufsGainScale = 1f
+            bassSwapProcessors[auxiliaryPlayer]?.highPassMix = 0f
+            bassSwapProcessors[auxiliaryPlayer]?.targetGainScale = 1f
 
             auxiliaryPlayer.stop()
             auxiliaryPlayer.clearMediaItems()
@@ -2257,6 +2264,8 @@ class DualPlayerEngine @Inject constructor(
         invalidateActiveTransition()
         resetPreparedWindowState()
         resetAllBassSwapProcessors()
+        auxiliaryLufsGainScale = 1f
+        playerB?.let { bassSwapProcessors[it]?.targetGainScale = 1f }
         playerB?.takeIf { it.mediaItemCount > 0 }?.let { auxiliaryPlayer ->
             try {
                 auxiliaryPlayer.stop()
@@ -2320,6 +2329,20 @@ class DualPlayerEngine @Inject constructor(
         playerB?.let { bassSwapProcessors[it]?.highPassMix = 0f }
     }
 
+    fun setMasterLufsGainScale(scale: Float) {
+        val clamped = if (scale.isFinite()) scale.coerceIn(0.50f, 1.0f) else 1.0f
+        masterLufsGainScale = clamped
+        if (::playerA.isInitialized) {
+            bassSwapProcessors[playerA]?.targetGainScale = clamped
+        }
+    }
+
+    fun setAuxiliaryLufsGainScale(scale: Float) {
+        val clamped = if (scale.isFinite()) scale.coerceIn(0.50f, 1.0f) else 1.0f
+        auxiliaryLufsGainScale = clamped
+        playerB?.let { bassSwapProcessors[it]?.targetGainScale = clamped }
+    }
+
     fun performTransition(settings: TransitionSettings, bassSwap: Boolean = false) {
         transitionJob?.cancel()
         if (volumeBeforeTransition == null) {
@@ -2371,12 +2394,13 @@ class DualPlayerEngine @Inject constructor(
 
         val outgoingStartVolume = (volumeBeforeTransition ?: playerA.volume).coerceIn(0f, 1f)
         auxiliaryPlayer.volume = 0f
-        if (!playerA.isPlaying && playerA.playbackState == Player.STATE_READY) playerA.play()
-        auxiliaryPlayer.playWhenReady = true
-        auxiliaryPlayer.play()
 
         val outgoingPlayer = playerA
         val incomingPlayer = auxiliaryPlayer
+
+        if (!playerA.isPlaying && playerA.playbackState == Player.STATE_READY) playerA.play()
+        auxiliaryPlayer.playWhenReady = true
+        auxiliaryPlayer.play()
 
         incomingPlayer.repeatMode = outgoingPlayer.repeatMode
         incomingPlayer.shuffleModeEnabled = outgoingPlayer.shuffleModeEnabled
@@ -2423,6 +2447,10 @@ class DualPlayerEngine @Inject constructor(
 
         playerA = incomingPlayer
         playerB = outgoingPlayer
+        masterLufsGainScale = auxiliaryLufsGainScale
+        auxiliaryLufsGainScale = 1f
+        bassSwapProcessors[playerA]?.targetGainScale = masterLufsGainScale
+        bassSwapProcessors[outgoingPlayer]?.targetGainScale = 1f
         auxiliaryOutputMode = builtOutputMode.also { builtOutputMode = auxiliaryOutputMode }
         activeWindowStartIndex = preparedWindowStartIndex
         activePlayerUsesWindowedQueue = preparedPlayerUsesWindowedQueue

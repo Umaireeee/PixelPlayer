@@ -84,34 +84,34 @@ class CueTransitionPlannerTest {
     }
 
     @Test
-    fun `LUFS match attenuates louder incoming track without clipping quieter ones`() {
-        val quietOut = track(id = "q", lufs = -16f)
-        val loudIn = track(id = "l", lufs = -10f)
-        val plan = CueTransitionPlanner.plan(
-            outgoing = quietOut,
-            incoming = loudIn,
-            baseSettings = TransitionSettings(durationMs = 4000),
-            trackDurationMs = 200_000L,
-            preset = TransitionPreset.BLEND,
-            minFadeMs = 500L,
-            guardWindowMs = 150L,
-            bassSwapEnabled = true,
-            lufsMatchEnabled = true
-        )
-        assertNotNull(plan?.incomingGainScale)
-        assertTrue(plan!!.incomingGainScale!! in 0.49f..0.55f)
+    fun `LUFS match uses fixed -14 LUFS target without boosting quiet tracks`() {
+        fun gainScale(outgoingLufs: Float, incomingLufs: Float): Float? {
+            val plan = CueTransitionPlanner.plan(
+                outgoing = track(id = "out", lufs = outgoingLufs),
+                incoming = track(id = "in", lufs = incomingLufs),
+                baseSettings = TransitionSettings(durationMs = 4000),
+                trackDurationMs = 200_000L,
+                preset = TransitionPreset.BLEND,
+                minFadeMs = 500L,
+                guardWindowMs = 150L,
+                bassSwapEnabled = true,
+                lufsMatchEnabled = true
+            )
+            return plan?.incomingGainScale
+        }
 
-        val quieterInPlan = CueTransitionPlanner.plan(
-            outgoing = loudIn,
-            incoming = quietOut,
-            baseSettings = TransitionSettings(durationMs = 4000),
-            trackDurationMs = 200_000L,
-            preset = TransitionPreset.BLEND,
-            minFadeMs = 500L,
-            guardWindowMs = 150L,
-            bassSwapEnabled = true,
-            lufsMatchEnabled = true
-        )
-        assertNull(quieterInPlan?.incomingGainScale)
+        val l8AgainstQuiet = gainScale(outgoingLufs = -16f, incomingLufs = -8f)
+        val l8AgainstLoud = gainScale(outgoingLufs = -8f, incomingLufs = -8f)
+        assertNotNull(l8AgainstQuiet)
+        assertNotNull(l8AgainstLoud)
+        assertEquals(l8AgainstQuiet!!, l8AgainstLoud!!, 1e-6f)
+        assertTrue(l8AgainstQuiet!! in 0.49f..0.52f, "Expected -6 dB attenuation, got $l8AgainstQuiet")
+
+        val l10 = gainScale(outgoingLufs = -16f, incomingLufs = -10f)
+        assertNotNull(l10)
+        assertTrue(l10!! in 0.62f..0.64f, "Expected ~0.631 gain scale, got $l10")
+
+        assertNull(gainScale(outgoingLufs = -8f, incomingLufs = -16f))
+        assertNull(gainScale(outgoingLufs = -8f, incomingLufs = -13.8f))
     }
 }

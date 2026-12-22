@@ -2,7 +2,6 @@ package com.lostf1sh.pixelplayeross.dj.presentation
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.lostf1sh.pixelplayeross.data.preferences.UserPreferencesRepository
 import com.lostf1sh.pixelplayeross.dj.data.mix.DjMixConfig
 import com.lostf1sh.pixelplayeross.dj.data.mix.DjMixPreferences
 import com.lostf1sh.pixelplayeross.dj.data.semantic.DjSemanticRepository
@@ -30,8 +29,7 @@ data class VibePlaylistBuildUiState(
 class DjSemanticSettingsViewModel @Inject constructor(
     private val semanticRepository: DjSemanticRepository,
     private val vibePlaylistGenerator: VibePlaylistGenerator,
-    private val djMixPreferences: DjMixPreferences,
-    private val userPreferencesRepository: UserPreferencesRepository
+    private val djMixPreferences: DjMixPreferences
 ) : ViewModel() {
 
     val state: StateFlow<SemanticEnrichmentState> = semanticRepository
@@ -119,12 +117,7 @@ class DjSemanticSettingsViewModel @Inject constructor(
     }
 
     fun setAutoMixEnabled(enabled: Boolean) {
-        viewModelScope.launch {
-            djMixPreferences.setAutoMixEnabled(enabled)
-            if (enabled) {
-                userPreferencesRepository.setCrossfadeEnabled(true)
-            }
-        }
+        viewModelScope.launch { djMixPreferences.setAutoMixEnabled(enabled) }
     }
 
     fun setTransitionPreset(preset: TransitionPreset) {

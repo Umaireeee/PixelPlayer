@@ -40,6 +40,7 @@ private data class TransitionSettingsSnapshot(
     val isCrossfadeEnabled: Boolean,
     val isSmartEnabled: Boolean,
     val djMixConfig: DjMixConfig,
+    val isReplayGainEnabled: Boolean,
 )
 
 /**
@@ -61,6 +62,9 @@ class TransitionController @Inject constructor(
     private var transitionSchedulerJob: Job? = null
     private var currentObservedPlayer: Player? = null
     private var needsDurationReschedule = false
+    private var masterLufsSyncJob: Job? = null
+    private var latestLufsMatchEnabled: Boolean = true
+    private var latestReplayGainEnabled: Boolean = false
 
     private val swapListener: (Player) -> Unit = { newPlayer ->
         Timber.tag("TransitionDebug").d("Controller detected player swap. Moving listener.")
@@ -101,6 +105,9 @@ class TransitionController @Inject constructor(
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                 Timber.tag("TransitionDebug").d("onMediaItemTransition: %s (reason=%d)", mediaItem?.mediaId, reason)
                 engine.setPauseAtEndOfMediaItems(shouldPause = false)
+                if (!engine.isTransitionRunning()) {
+                    syncMasterLufsGain(mediaItem)
+                }
 
                 mediaItem?.let { scheduleTransitionFor(it) }
             }
@@ -193,6 +200,41 @@ class TransitionController @Inject constructor(
                     engine.masterPlayer.currentMediaItem?.let { scheduleTransitionFor(it) }
                 }
         }
+
+        scope.launch {
+            combine(
+                djMixPreferences.configFlow.map { it.lufsMatchEnabled }.distinctUntilChanged(),
+                userPreferencesRepository.replayGainEnabledFlow.distinctUntilChanged(),
+            ) { lufsMatch, rgEnabled -> lufsMatch to rgEnabled }
+                .distinctUntilChanged()
+                .collect { (lufsMatch, rgEnabled) ->
+                    latestLufsMatchEnabled = lufsMatch
+                    latestReplayGainEnabled = rgEnabled
+                    if (!engine.isTransitionRunning()) {
+                        syncMasterLufsGain(engine.masterPlayer.currentMediaItem)
+                    }
+                }
+        }
+    }
+
+    private fun syncMasterLufsGain(mediaItem: MediaItem?) {
+        masterLufsSyncJob?.cancel()
+        if (!latestLufsMatchEnabled || latestReplayGainEnabled || mediaItem == null) {
+            engine.setMasterLufsGainScale(1f)
+            return
+        }
+        val songId = mediaItem.mediaId
+        masterLufsSyncJob = scope.launch {
+            val profile = djAnalysisRepository.getProfilesForSongs(listOf(songId))[songId]
+            if (engine.masterPlayer.currentMediaItem?.mediaId == songId && !engine.isTransitionRunning()) {
+                val scale = if (latestLufsMatchEnabled && !latestReplayGainEnabled) {
+                    CueTransitionPlanner.computeTargetGainScale(profile?.lufs) ?: 1f
+                } else {
+                    1f
+                }
+                engine.setMasterLufsGainScale(scale)
+            }
+        }
     }
 
     private fun scheduleTransitionFor(currentMediaItem: MediaItem) {
@@ -271,18 +313,22 @@ class TransitionController @Inject constructor(
                 isCrossfadeEnabledFlow,
                 userPreferencesRepository.smartCrossfadeEnabledFlow,
                 djMixPreferences.configFlow,
-            ) { resolution, isEnabled, isSmartEnabled, djMixConfig ->
+                userPreferencesRepository.replayGainEnabledFlow,
+            ) { resolution, isEnabled, isSmartEnabled, djMixConfig, isReplayGainEnabled ->
                 TransitionSettingsSnapshot(
                     resolution = resolution,
                     isCrossfadeEnabled = isEnabled,
                     isSmartEnabled = isSmartEnabled,
                     djMixConfig = djMixConfig,
+                    isReplayGainEnabled = isReplayGainEnabled,
                 )
             }.distinctUntilChanged()
             .collectLatest { snapshot ->
                 needsDurationReschedule = false
                 val resolution = snapshot.resolution
-                val isEnabled = snapshot.isCrossfadeEnabled
+                val autoMixActive = snapshot.djMixConfig.autoMixEnabled &&
+                    resolution.source != TransitionSource.PLAYLIST_SPECIFIC
+                val isEnabled = snapshot.isCrossfadeEnabled || autoMixActive
 
                 val settings = resolution.settings
                 Timber.tag("TransitionDebug").d(
@@ -303,7 +349,7 @@ class TransitionController @Inject constructor(
                     return@collectLatest
                 }
 
-                if (settings.mode == TransitionMode.NONE || settings.durationMs <= 0) {
+                if (!autoMixActive && (settings.mode == TransitionMode.NONE || settings.durationMs <= 0)) {
                     Timber.tag("TransitionDebug").d("Transition disabled or zero duration.")
                     engine.cancelNext()
                     engine.setPauseAtEndOfMediaItems(shouldPause = false)
@@ -314,7 +360,10 @@ class TransitionController @Inject constructor(
                 // (cached in-memory after the first read — never decodes audio).
                 // A user-authored per-pair rule (PLAYLIST_SPECIFIC) is explicit intent and
                 // is never overridden by the automatic tempo logic.
-                val smartApplies = snapshot.isSmartEnabled &&
+                val smartApplies = snapshot.isCrossfadeEnabled &&
+                    snapshot.isSmartEnabled &&
+                    settings.mode != TransitionMode.NONE &&
+                    settings.durationMs > 0 &&
                     resolution.source != TransitionSource.PLAYLIST_SPECIFIC
                 val outgoingBpm = if (smartApplies) trackBpmRepository.bpmFor(currentMediaItem) else null
                 val incomingBpm = if (smartApplies) trackBpmRepository.bpmFor(nextMediaItem) else null
@@ -373,7 +422,7 @@ class TransitionController @Inject constructor(
                         minFadeMs = minFade,
                         guardWindowMs = guardWindow,
                         bassSwapEnabled = snapshot.djMixConfig.bassSwapEnabled,
-                        lufsMatchEnabled = snapshot.djMixConfig.lufsMatchEnabled,
+                        lufsMatchEnabled = snapshot.djMixConfig.lufsMatchEnabled && !snapshot.isReplayGainEnabled,
                     )
                 } else {
                     null
@@ -381,6 +430,17 @@ class TransitionController @Inject constructor(
 
                 val maxFadeDuration = (duration - guardWindow).coerceAtLeast(minFade)
                 val effectiveSettings = cuePlan?.settings ?: smartPlan?.settings ?: settings
+                if (effectiveSettings.mode == TransitionMode.NONE || effectiveSettings.durationMs <= 0) {
+                    Timber.tag("TransitionDebug").d("Effective transition disabled or zero duration.")
+                    engine.cancelNext()
+                    engine.setPauseAtEndOfMediaItems(shouldPause = false)
+                    return@collectLatest
+                }
+                val incomingLufsScale = if (snapshot.djMixConfig.lufsMatchEnabled && !snapshot.isReplayGainEnabled) {
+                    cuePlan?.incomingGainScale ?: 1f
+                } else {
+                    1f
+                }
                 val effectiveDuration = effectiveSettings.durationMs.toLong()
                     .coerceAtLeast(minFade)
                     .coerceAtMost(maxFadeDuration)
@@ -406,11 +466,10 @@ class TransitionController @Inject constructor(
                     if (remaining > 0L) {
                         Timber.tag("TransitionDebug").d("Preparing next track for immediate overlap: %s", nextMediaItem.mediaId)
                         engine.prepareNext(transitionTarget, incomingStartPositionMs)
+                        engine.setAuxiliaryLufsGainScale(incomingLufsScale)
                         val adjustedDuration = remaining.coerceAtMost(effectiveDuration)
                         Timber.tag("TransitionDebug").w("Already past transition point! Triggering immediately.")
-                        if (engine.incomingTrackReplayGainVolume == null && cuePlan?.incomingGainScale != null) {
-                            engine.incomingTrackReplayGainVolume = cuePlan.incomingGainScale
-                        }
+                        engine.setAuxiliaryLufsGainScale(incomingLufsScale)
                         engine.performTransition(
                             effectiveSettings.copy(durationMs = adjustedDuration.toInt()),
                             bassSwap = useBassSwap
@@ -429,6 +488,7 @@ class TransitionController @Inject constructor(
                 if (player.currentPosition >= preparePoint) {
                     Timber.tag("TransitionDebug").d("Preparing next track for overlap: %s", nextMediaItem.mediaId)
                     engine.prepareNext(transitionTarget, incomingStartPositionMs)
+                    engine.setAuxiliaryLufsGainScale(incomingLufsScale)
                     nextPrepared = true
                 }
 
@@ -446,6 +506,7 @@ class TransitionController @Inject constructor(
                         if (untilPrepare <= 0L) {
                             Timber.tag("TransitionDebug").d("Preparing next track for overlap: %s", nextMediaItem.mediaId)
                             engine.prepareNext(transitionTarget, incomingStartPositionMs)
+                            engine.setAuxiliaryLufsGainScale(incomingLufsScale)
                             nextPrepared = true
                             continue
                         }
@@ -468,14 +529,13 @@ class TransitionController @Inject constructor(
                     if (!nextPrepared) {
                         Timber.tag("TransitionDebug").d("Preparing next track for overlap: %s", nextMediaItem.mediaId)
                         engine.prepareNext(transitionTarget, incomingStartPositionMs)
+                        engine.setAuxiliaryLufsGainScale(incomingLufsScale)
                     }
                     val remaining = (duration - player.currentPosition).coerceAtLeast(0L)
                     if (remaining > 0L) {
                         val adjustedDuration = remaining.coerceAtMost(effectiveDuration)
                         Timber.tag("TransitionDebug").d("FIRING TRANSITION NOW!")
-                        if (engine.incomingTrackReplayGainVolume == null && cuePlan?.incomingGainScale != null) {
-                            engine.incomingTrackReplayGainVolume = cuePlan.incomingGainScale
-                        }
+                        engine.setAuxiliaryLufsGainScale(incomingLufsScale)
                         engine.performTransition(
                             effectiveSettings.copy(durationMs = adjustedDuration.toInt()),
                             bassSwap = useBassSwap
