@@ -714,4 +714,135 @@ class VibeQueueEngineTest {
             "Expected upbeat dance pop tracks to be excluded: $queue"
         )
     }
+
+    @Test
+    fun `focus preset prefers lo-fi study tracks over emotional late-night ballads`() {
+        val studyTracks = (0 until 14).map { i ->
+            TrackVibeCandidate(
+                songId = "study$i",
+                artist = "Study Artist $i",
+                title = "Lo-Fi Study $i",
+                bpm = 96f + (i % 5),
+                camelotKey = key8A,
+                energy = 0.38f,
+                brightness = 0.42f,
+                punch = 0.20f,
+                hasSemantic = true,
+                language = "Instrumental",
+                genre = "Lo-Fi",
+                moodTags = listOf("lo-fi", "atmospheric", "chill"),
+                isMusicTrack = true,
+                lateNightScore = 0.72f,
+                focusScore = 0.88f,
+                grooveScore = 0.28f,
+                peakScore = 0.08f
+            )
+        }
+        val sadBallads = (0 until 14).map { i ->
+            TrackVibeCandidate(
+                songId = "ballad$i",
+                artist = "Ballad Artist $i",
+                title = "Sad Ghazal $i",
+                bpm = 86f,
+                camelotKey = key8A,
+                energy = 0.34f,
+                brightness = 0.36f,
+                punch = 0.24f,
+                hasSemantic = true,
+                language = "Urdu",
+                genre = "Ghazal",
+                moodTags = listOf("melancholic", "nostalgic", "late-night"),
+                isMusicTrack = true,
+                lateNightScore = 0.92f,
+                focusScore = 0.56f,
+                grooveScore = 0.18f,
+                peakScore = 0.05f
+            )
+        }
+
+        val focusQueue = VibeQueueEngine.buildPresetQueue(
+            preset = VibePreset.FOCUS,
+            pool = studyTracks + sadBallads,
+            maxTracks = 35
+        )
+
+        assertTrue(focusQueue.all { it.startsWith("study") }, "Focus should not pad with late-night ballads: $focusQueue")
+    }
+
+    @Test
+    fun `adaptUpcomingQueueAfterSkip keeps next track locked and pushes skipped vibe back`() {
+        val skipped = TrackVibeCandidate(
+            songId = "skip1",
+            artist = "Party Artist",
+            title = "Loud Track",
+            bpm = 128f,
+            energy = 0.85f,
+            brightness = 0.80f,
+            punch = 0.85f,
+            hasSemantic = true,
+            language = "Punjabi",
+            genre = "Dance Pop",
+            moodTags = listOf("upbeat", "energetic"),
+            lateNightScore = 0.12f,
+            focusScore = 0.10f,
+            grooveScore = 0.78f,
+            peakScore = 0.90f
+        )
+        val lockedNext = TrackVibeCandidate(
+            songId = "nowPlaying",
+            artist = "Bridge Artist",
+            title = "Bridge Track",
+            bpm = 104f,
+            energy = 0.55f,
+            hasSemantic = true,
+            language = "Urdu",
+            genre = "Indie Pop",
+            moodTags = listOf("chill", "groovy"),
+            lateNightScore = 0.50f,
+            focusScore = 0.50f,
+            grooveScore = 0.65f,
+            peakScore = 0.40f
+        )
+        val sameVibeAsSkipped = TrackVibeCandidate(
+            songId = "clone1",
+            artist = "Party Artist",
+            title = "Another Loud Track",
+            bpm = 130f,
+            energy = 0.86f,
+            brightness = 0.82f,
+            punch = 0.86f,
+            hasSemantic = true,
+            language = "Punjabi",
+            genre = "Dance Pop",
+            moodTags = listOf("upbeat", "energetic"),
+            lateNightScore = 0.10f,
+            focusScore = 0.10f,
+            grooveScore = 0.80f,
+            peakScore = 0.92f
+        )
+        val freshChill = TrackVibeCandidate(
+            songId = "fresh1",
+            artist = "Indie Acoustic",
+            title = "Warm Track",
+            bpm = 92f,
+            energy = 0.36f,
+            brightness = 0.34f,
+            punch = 0.30f,
+            hasSemantic = true,
+            language = "Urdu",
+            genre = "Indie Acoustic",
+            moodTags = listOf("melancholic", "chill", "late-night"),
+            lateNightScore = 0.86f,
+            focusScore = 0.60f,
+            grooveScore = 0.32f,
+            peakScore = 0.12f
+        )
+
+        val adapted = VibeQueueEngine.adaptUpcomingQueueAfterSkip(
+            skippedTrack = skipped,
+            upcoming = listOf(lockedNext, sameVibeAsSkipped, freshChill)
+        )
+
+        assertEquals(listOf("nowPlaying", "fresh1", "clone1"), adapted)
+    }
 }

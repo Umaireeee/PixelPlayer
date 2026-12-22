@@ -1697,6 +1697,8 @@ class PlayerViewModel @Inject constructor(
     }
 
     private var transitionSchedulerJob: Job? = null
+    private var vibeSkipAdaptJob: Job? = null
+    private val vibeSessionSkippedIds = ArrayDeque<String>()
 
     private fun incrementSongScore(song: Song) {
         listeningStatsTracker.onVoluntarySelection(song.id)
@@ -3280,6 +3282,8 @@ class PlayerViewModel @Inject constructor(
     private fun playVibeQueue(songs: List<Song>, startSong: Song, queueName: String) {
         if (songs.isEmpty()) return
         cancelPendingFullQueuePlayback()
+        vibeSkipAdaptJob?.cancel()
+        vibeSessionSkippedIds.clear()
         val requestToken = beginDirectPlaybackRequest()
         directPlaybackJob = viewModelScope.launch {
             transitionSchedulerJob?.cancel()
@@ -4811,11 +4815,103 @@ class PlayerViewModel @Inject constructor(
     }
 
     fun nextSong() {
+        val currentSong = playbackStateHolder.stablePlayerState.value.currentSong
+        val controller = mediaController
+        val positionMs = controller?.currentPosition ?: 0L
+        val durationMs = controller?.duration?.takeIf { it > 0L } ?: currentSong?.duration ?: 0L
+        val isVibeQueue = _playerUiState.value.currentQueueSourceName == "Vibe Queue"
+        val isEarlyVibeSkip = currentSong != null &&
+            isVibeQueue &&
+            positionMs in 1_000L..25_000L &&
+            (durationMs <= 0L || positionMs < durationMs / 3L)
+
         AdvancedPerformanceDiagnostics.recordEventIfEnabled(
             type = AdvancedPerformanceDiagnostics.EventTypes.PLAYBACK,
             name = "next_requested",
         )
         playbackStateHolder.nextSong()
+
+        if (isEarlyVibeSkip && currentSong != null) {
+            adaptActiveVibeQueueAfterSkip(currentSong)
+        }
+    }
+
+    private fun adaptActiveVibeQueueAfterSkip(skippedSong: Song) {
+        val queueSnapshot = _playerUiState.value.currentPlaybackQueue.toList()
+        val skippedIndex = queueSnapshot.indexOfFirst { it.id == skippedSong.id }
+        if (skippedIndex < 0) return
+        val nextPlayingIndex = skippedIndex + 1
+        val tailStart = skippedIndex + 2
+        if (tailStart >= queueSnapshot.lastIndex) return
+
+        vibeSessionSkippedIds.remove(skippedSong.id)
+        vibeSessionSkippedIds.addFirst(skippedSong.id)
+        while (vibeSessionSkippedIds.size > 4) {
+            vibeSessionSkippedIds.removeLast()
+        }
+        val previousSkippedIds = vibeSessionSkippedIds.drop(1)
+        val upcomingSongs = queueSnapshot.subList(nextPlayingIndex, queueSnapshot.size)
+        val songsById = queueSnapshot.associateBy { it.id }
+
+        vibeSkipAdaptJob?.cancel()
+        vibeSkipAdaptJob = viewModelScope.launch {
+            val desiredUpcomingIds = withContext(Dispatchers.IO) {
+                val allIds = (upcomingSongs.map { it.id } + skippedSong.id + previousSkippedIds).distinct()
+                val audioProfiles = djAnalysisRepository.getProfilesForSongs(allIds)
+                val semanticProfiles = djSemanticRepository.getSemanticProfilesForSongs(allIds)
+
+                fun Song.toCandidate(): TrackVibeCandidate {
+                    val audio = audioProfiles[id]
+                    val semantic = semanticProfiles[id]
+                    return audio?.toVibeCandidate(artist = artist, title = title, semantic = semantic)
+                        ?: TrackVibeCandidate(
+                            songId = id,
+                            artist = semantic?.cleanArtist?.ifBlank { artist } ?: artist,
+                            title = semantic?.cleanTitle?.ifBlank { title } ?: title,
+                            durationMs = duration,
+                            hasSemantic = semantic != null,
+                            language = semantic?.language.orEmpty(),
+                            genre = semantic?.genre.orEmpty(),
+                            subgenre = semantic?.subgenre.orEmpty(),
+                            moodTags = semantic?.moodTags.orEmpty(),
+                            isMusicTrack = semantic?.isMusicTrack ?: true,
+                            lateNightScore = semantic?.lateNightScore ?: 0.5f,
+                            focusScore = semantic?.focusScore ?: 0.5f,
+                            grooveScore = semantic?.grooveScore ?: 0.5f,
+                            peakScore = semantic?.peakScore ?: 0.5f
+                        )
+                }
+
+                VibeQueueEngine.adaptUpcomingQueueAfterSkip(
+                    skippedTrack = skippedSong.toCandidate(),
+                    upcoming = upcomingSongs.map { it.toCandidate() },
+                    previouslySkipped = previousSkippedIds.mapNotNull { songsById[it]?.toCandidate() }
+                )
+            }
+
+            val controller = mediaController ?: return@launch
+            if (dualPlayerEngine.isUsingWindowedQueue()) return@launch
+            if (_playerUiState.value.currentQueueSourceName != "Vibe Queue") return@launch
+            if (controller.currentMediaItemIndex != nextPlayingIndex) return@launch
+            if (controller.mediaItemCount != queueSnapshot.size) return@launch
+
+            val desiredTailIds = desiredUpcomingIds.drop(1)
+            for (offset in desiredTailIds.indices) {
+                val targetIndex = tailStart + offset
+                val wantedId = desiredTailIds[offset]
+                var foundIndex = -1
+                for (idx in targetIndex until controller.mediaItemCount) {
+                    if (controller.getMediaItemAt(idx).mediaId == wantedId) {
+                        foundIndex = idx
+                        break
+                    }
+                }
+                if (foundIndex > targetIndex) {
+                    controller.moveMediaItem(foundIndex, targetIndex)
+                }
+            }
+            updateCurrentPlaybackQueueFromPlayer(controller)
+        }
     }
 
     fun previousSong() {

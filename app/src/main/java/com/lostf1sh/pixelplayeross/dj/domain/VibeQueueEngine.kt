@@ -530,7 +530,141 @@ object VibeQueueEngine {
         val affinity = candidate.scoreFor(preset)
         val semanticDist = 1f - affinity
         val semanticPenalty = steepBoundaryPenalty(0.46f - affinity)
-        return 0.55f * semanticDist + 0.45f * dspCost + semanticPenalty
+        val contrastAdjustment = when (preset) {
+            VibePreset.FOCUS -> {
+                val balladBleed = (candidate.lateNightScore - candidate.focusScore - 0.08f)
+                    .coerceAtLeast(0f)
+                val studyBonus = if (hasFocusSignatureTag(candidate.moodTags) && candidate.focusScore >= 0.55f) {
+                    -0.06f
+                } else {
+                    0f
+                }
+                0.45f * balladBleed + studyBonus
+            }
+            VibePreset.LATE_NIGHT -> {
+                val otherPeak = maxOf(candidate.grooveScore, candidate.peakScore)
+                val upbeatBleed = (otherPeak - candidate.lateNightScore - 0.08f).coerceAtLeast(0f)
+                0.35f * upbeatBleed
+            }
+            else -> 0f
+        }
+        return (0.55f * semanticDist + 0.45f * dspCost + semanticPenalty + contrastAdjustment)
+            .coerceAtLeast(0f)
+    }
+
+    /** Public semantic distance shared by VibeQueueEngine and SmartReorderEngine. */
+    fun semanticProfileDistance(a: TrackSemanticProfile, b: TrackSemanticProfile): Float {
+        return computeSemanticDistance(
+            lateNightA = a.lateNightScore,
+            focusA = a.focusScore,
+            grooveA = a.grooveScore,
+            peakA = a.peakScore,
+            genreA = a.genre,
+            subA = a.subgenre,
+            moodTagsA = a.moodTags,
+            langA = a.language,
+            lateNightB = b.lateNightScore,
+            focusB = b.focusScore,
+            grooveB = b.grooveScore,
+            peakB = b.peakScore,
+            genreB = b.genre,
+            subB = b.subgenre,
+            moodTagsB = b.moodTags,
+            langB = b.language
+        )
+    }
+
+    /**
+     * Live Spotify-style skip adaptation: keeps upcoming.first() (now playing) locked at index 0
+     * and re-ranks upcoming.drop(1) so tracks closely matching early-skipped track(s) move back.
+     */
+    fun adaptUpcomingQueueAfterSkip(
+        skippedTrack: TrackVibeCandidate,
+        upcoming: List<TrackVibeCandidate>,
+        previouslySkipped: List<TrackVibeCandidate> = emptyList()
+    ): List<String> {
+        if (upcoming.size <= 2) return upcoming.map { it.songId }
+
+        val lockedNext = upcoming.first()
+        val tail = upcoming.drop(1)
+        val skippedChain = (listOf(skippedTrack) + previouslySkipped)
+            .distinctBy { it.songId }
+            .take(4)
+        val normalizer = FeatureNormalizer(upcoming + skippedChain)
+        val tailDenom = (tail.size - 1).coerceAtLeast(1).toFloat()
+
+        val scored = tail.mapIndexed { idx, candidate ->
+            val positionBias = 0.22f * (idx.toFloat() / tailDenom)
+            var penalty = 0f
+            for ((skipIdx, skipped) in skippedChain.withIndex()) {
+                val recencyWeight = if (skipIdx == 0) 1.0f else 0.65f
+                val skippedArtist = normalizedArtist(skipped.artist)
+                val candArtist = normalizedArtist(candidate.artist)
+                val artistPenalty = if (skippedArtist != null && skippedArtist == candArtist) 0.55f else 0f
+
+                val similarity = if (skipped.hasSemantic && candidate.hasSemantic) {
+                    1f - semanticTrackDistance(skipped, candidate)
+                } else {
+                    val dspDist = (
+                        abs(normalizer.energy(skipped) - normalizer.energy(candidate)) +
+                            abs(normalizer.brightness(skipped) - normalizer.brightness(candidate)) +
+                            abs(normalizer.punch(skipped) - normalizer.punch(candidate))
+                        ) / 3f
+                    (1f - dspDist).coerceIn(0f, 1f)
+                }
+                val simPenalty = ((similarity - 0.45f).coerceAtLeast(0f) / 0.55f) * 0.75f
+                penalty = maxOf(penalty, recencyWeight * (artistPenalty + simPenalty))
+            }
+            Triple(candidate, positionBias + penalty, idx)
+        }.sortedWith(
+            compareBy<Triple<TrackVibeCandidate, Float, Int>> { it.second }
+                .thenBy { it.third }
+        )
+
+        val reorderedTail = ArrayList<TrackVibeCandidate>(tail.size)
+        val remaining = scored.map { it.first }.toMutableList()
+        val recentArtists = ArrayDeque<String>()
+        normalizedArtist(lockedNext.artist)?.let { recentArtists.addLast(it) }
+
+        while (remaining.isNotEmpty()) {
+            val pickIdx = remaining.indexOfFirst { cand ->
+                val a = normalizedArtist(cand.artist)
+                a == null || a !in recentArtists
+            }.let { if (it >= 0) it else 0 }
+            val chosen = remaining.removeAt(pickIdx)
+            reorderedTail.add(chosen)
+            normalizedArtist(chosen.artist)?.let { a ->
+                recentArtists.addLast(a)
+                if (recentArtists.size > COOLDOWN_WINDOW) recentArtists.removeFirst()
+            }
+        }
+
+        return listOf(lockedNext.songId) + reorderedTail.map { it.songId }
+    }
+
+    internal fun deduplicateCandidates(candidates: List<TrackVibeCandidate>): List<TrackVibeCandidate> {
+        return deduplicateByCanonicalTitle(
+            candidates = candidates.filter { it.songId.isNotBlank() }.distinctBy { it.songId },
+            seedTitleKey = null
+        )
+    }
+
+    internal fun bestPresetByAudio(
+        candidate: TrackVibeCandidate,
+        pool: List<TrackVibeCandidate>
+    ): VibePreset {
+        val analyzed = pool.filter { it.isAnalyzed() }
+        val normalizer = FeatureNormalizer(if (analyzed.isNotEmpty()) analyzed else listOf(candidate))
+        return VibePreset.entries.minByOrNull { preset ->
+            presetCost(preset, candidate.copy(hasSemantic = false), normalizer)
+        } ?: VibePreset.GROOVE
+    }
+
+    internal fun hasFocusSignatureTag(moodTags: List<String>): Boolean {
+        return moodTags.any { tag ->
+            val clean = tag.trim().lowercase()
+            clean == "lo-fi" || clean == "atmospheric" || clean == "dreamy"
+        }
     }
 
     private fun steepBoundaryPenalty(excess: Float): Float {
@@ -571,31 +705,69 @@ object VibeQueueEngine {
     }
 
     private fun semanticTrackDistance(a: TrackVibeCandidate, b: TrackVibeCandidate): Float {
+        return computeSemanticDistance(
+            lateNightA = a.lateNightScore,
+            focusA = a.focusScore,
+            grooveA = a.grooveScore,
+            peakA = a.peakScore,
+            genreA = a.genre,
+            subA = a.subgenre,
+            moodTagsA = a.moodTags,
+            langA = a.language,
+            lateNightB = b.lateNightScore,
+            focusB = b.focusScore,
+            grooveB = b.grooveScore,
+            peakB = b.peakScore,
+            genreB = b.genre,
+            subB = b.subgenre,
+            moodTagsB = b.moodTags,
+            langB = b.language
+        )
+    }
+
+    private fun computeSemanticDistance(
+        lateNightA: Float,
+        focusA: Float,
+        grooveA: Float,
+        peakA: Float,
+        genreA: String,
+        subA: String,
+        moodTagsA: List<String>,
+        langA: String,
+        lateNightB: Float,
+        focusB: Float,
+        grooveB: Float,
+        peakB: Float,
+        genreB: String,
+        subB: String,
+        moodTagsB: List<String>,
+        langB: String
+    ): Float {
         val profileDist = (
-            abs(a.lateNightScore - b.lateNightScore) +
-                abs(a.focusScore - b.focusScore) +
-                abs(a.grooveScore - b.grooveScore) +
-                abs(a.peakScore - b.peakScore)
+            abs(lateNightA - lateNightB) +
+                abs(focusA - focusB) +
+                abs(grooveA - grooveB) +
+                abs(peakA - peakB)
             ) / 4f
 
-        val genreA = a.genre.trim().lowercase()
-        val genreB = b.genre.trim().lowercase()
-        val subA = a.subgenre.trim().lowercase()
-        val subB = b.subgenre.trim().lowercase()
+        val cleanGenreA = genreA.trim().lowercase()
+        val cleanGenreB = genreB.trim().lowercase()
+        val cleanSubA = subA.trim().lowercase()
+        val cleanSubB = subB.trim().lowercase()
         val genreDist = when {
-            genreA.isEmpty() || genreB.isEmpty() -> 0.35f
-            genreA == genreB && subA.isNotEmpty() && subA == subB -> 0.0f
-            genreA == genreB -> 0.15f
-            genreA in genreB || genreB in genreA -> 0.25f
+            cleanGenreA.isEmpty() || cleanGenreB.isEmpty() -> 0.35f
+            cleanGenreA == cleanGenreB && cleanSubA.isNotEmpty() && cleanSubA == cleanSubB -> 0.0f
+            cleanGenreA == cleanGenreB -> 0.15f
+            cleanGenreA in cleanGenreB || cleanGenreB in cleanGenreA -> 0.25f
             else -> {
-                val tokensA = (genreA + " " + subA).split(' ', '-', '/').filter { it.length > 2 }.toSet()
-                val tokensB = (genreB + " " + subB).split(' ', '-', '/').filter { it.length > 2 }.toSet()
+                val tokensA = (cleanGenreA + " " + cleanSubA).split(' ', '-', '/').filter { it.length > 2 }.toSet()
+                val tokensB = (cleanGenreB + " " + cleanSubB).split(' ', '-', '/').filter { it.length > 2 }.toSet()
                 if (tokensA.intersect(tokensB).isNotEmpty()) 0.35f else 0.65f
             }
         }
 
-        val tagsA = a.moodTags.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.toSet()
-        val tagsB = b.moodTags.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.toSet()
+        val tagsA = moodTagsA.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.toSet()
+        val tagsB = moodTagsB.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.toSet()
         val moodDist = if (tagsA.isEmpty() || tagsB.isEmpty()) {
             0.35f
         } else {
@@ -603,13 +775,13 @@ object VibeQueueEngine {
             1f - (tagsA.intersect(tagsB).size.toFloat() / unionSize.coerceAtLeast(1))
         }
 
-        val langA = canonicalLanguageFamily(a.language)
-        val langB = canonicalLanguageFamily(b.language)
+        val canonicalLangA = canonicalLanguageFamily(langA)
+        val canonicalLangB = canonicalLanguageFamily(langB)
         val langDist = when {
-            langA.isEmpty() || langB.isEmpty() -> 0.15f
-            langA == langB -> 0.0f
-            (langA == "hindi-urdu" && langB == "punjabi") ||
-                (langA == "punjabi" && langB == "hindi-urdu") -> 0.12f
+            canonicalLangA.isEmpty() || canonicalLangB.isEmpty() -> 0.15f
+            canonicalLangA == canonicalLangB -> 0.0f
+            (canonicalLangA == "hindi-urdu" && canonicalLangB == "punjabi") ||
+                (canonicalLangA == "punjabi" && canonicalLangB == "hindi-urdu") -> 0.12f
             else -> 0.25f
         }
 

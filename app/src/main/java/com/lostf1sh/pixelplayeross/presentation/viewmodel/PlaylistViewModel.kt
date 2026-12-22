@@ -21,6 +21,7 @@ import com.lostf1sh.pixelplayeross.data.playlist.SmartPlaylistBuilder
 import com.lostf1sh.pixelplayeross.data.preferences.PlaylistPreferencesRepository
 import com.lostf1sh.pixelplayeross.data.repository.MusicRepository
 import com.lostf1sh.pixelplayeross.dj.data.analysis.DjAnalysisRepository
+import com.lostf1sh.pixelplayeross.dj.data.semantic.DjSemanticRepository
 import com.lostf1sh.pixelplayeross.dj.data.analysis.DjScanState
 import com.lostf1sh.pixelplayeross.dj.domain.SmartReorderConfig
 import com.lostf1sh.pixelplayeross.dj.domain.SmartReorderEngine
@@ -88,6 +89,7 @@ class PlaylistViewModel @Inject constructor(
     private val serverPlaylists: NavidromePlaylistWriteBack,
     private val jellyfinPlaylists: JellyfinPlaylistWriteBack,
     private val djAnalysisRepository: DjAnalysisRepository,
+    private val djSemanticRepository: DjSemanticRepository,
     @ApplicationContext private val context: Context
 ) : ViewModel() {
 
@@ -872,6 +874,9 @@ class PlaylistViewModel @Inject constructor(
             val profilesById = withContext(Dispatchers.IO) {
                 djAnalysisRepository.getProfilesForSongs(songIds)
             }
+            val semanticById = withContext(Dispatchers.IO) {
+                djSemanticRepository.getSemanticProfilesForSongs(songIds)
+            }
             val audioProfiles = songIds.map { songId ->
                 val profile = profilesById[songId] ?: TrackAudioProfile(
                     songId = songId,
@@ -898,7 +903,8 @@ class PlaylistViewModel @Inject constructor(
             val orderedIds = SmartReorderEngine.reorder(
                 tracks = audioProfiles,
                 config = config,
-                anchorFirstTrack = anchorFirst
+                anchorFirstTrack = anchorFirst,
+                semanticBySongId = semanticById
             ).orderedSongIds
             if (orderedIds.isEmpty()) return@launch
             var savedOrder: List<String>? = null

@@ -49,6 +49,7 @@ fun AiVibeTaggingCard(
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val savedApiKey by viewModel.savedApiKey.collectAsStateWithLifecycle()
+    val playlistBuildState by viewModel.playlistBuildState.collectAsStateWithLifecycle()
 
     var apiKeyDraft by rememberSaveable { mutableStateOf("") }
     var baseUrlDraft by rememberSaveable { mutableStateOf(DeepSeekConfig.DEFAULT_BASE_URL) }
@@ -241,6 +242,35 @@ fun AiVibeTaggingCard(
                     ) {
                         Text("Re-tag All")
                     }
+                }
+            }
+
+            if (state.cachedCount > 0) {
+                OutlinedButton(
+                    onClick = { viewModel.buildVibePlaylists() },
+                    enabled = !state.isActive && !playlistBuildState.isBuilding,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        if (playlistBuildState.isBuilding) {
+                            "Building Vibe Playlists..."
+                        } else {
+                            "Auto-Build 4 Vibe Playlists"
+                        }
+                    )
+                }
+
+                val playlistMsg = playlistBuildState.statusMessage
+                if (!playlistMsg.isNullOrBlank()) {
+                    Text(
+                        text = playlistMsg,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (playlistBuildState.isError) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                    )
                 }
             }
 

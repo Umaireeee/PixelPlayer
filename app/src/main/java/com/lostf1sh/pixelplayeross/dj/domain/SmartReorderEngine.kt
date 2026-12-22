@@ -23,6 +23,7 @@ object SmartReorderEngine {
     private const val CANDIDATE_WINDOW_SIZE = 32
     private const val BOUNDED_SWAP_WINDOW = 8
     private const val BOUNDED_REFINEMENT_PASSES = 2
+    private const val SEMANTIC_TRANSITION_WEIGHT = 0.28f
 
     /**
      * Read-only display fallback: when the artist tag is blank or a placeholder, derive
@@ -80,7 +81,9 @@ object SmartReorderEngine {
         from: TrackAudioProfile,
         to: TrackAudioProfile,
         config: SmartReorderConfig,
-        targetEnergy: Float? = null
+        targetEnergy: Float? = null,
+        fromSemantic: TrackSemanticProfile? = null,
+        toSemantic: TrackSemanticProfile? = null
     ): Float {
         val bpmCost = CamelotWheel.normalizedBpmCost(
             fromBpm = from.bpm,
@@ -118,18 +121,25 @@ object SmartReorderEngine {
             0f
         }
 
+        val semanticPenalty = if (fromSemantic != null && toSemantic != null) {
+            SEMANTIC_TRANSITION_WEIGHT * VibeQueueEngine.semanticProfileDistance(fromSemantic, toSemantic)
+        } else {
+            0f
+        }
         val cost = config.bpmWeight * bpmCost +
             config.keyWeight * keyCost +
             config.energyWeight * energyCost +
             largeJumpPenalty +
-            halfDoublePenalty
+            halfDoublePenalty +
+            semanticPenalty
         return if (cost.isFinite()) cost.coerceAtLeast(0f) else 0.5f
     }
 
     fun reorder(
         tracks: List<TrackAudioProfile>,
         config: SmartReorderConfig = SmartReorderConfig(),
-        anchorFirstTrack: Boolean = false
+        anchorFirstTrack: Boolean = false,
+        semanticBySongId: Map<String, TrackSemanticProfile> = emptyMap()
     ): ReorderedResult {
         if (tracks.isEmpty()) {
             return ReorderedResult(emptyList(), 1f, emptyList())
@@ -138,8 +148,16 @@ object SmartReorderEngine {
             return ReorderedResult(listOf(tracks.first().songId), 1f, emptyList())
         }
 
-        val ordered = orderTracks(tracks, config, anchorFirstTrack)
-        val pairCosts = ordered.zipWithNext { a, b -> transitionCost(a, b, config) }
+        val ordered = orderTracks(tracks, config, anchorFirstTrack, semanticBySongId)
+        val pairCosts = ordered.zipWithNext { a, b ->
+            transitionCost(
+                a,
+                b,
+                config,
+                fromSemantic = semanticBySongId[a.songId],
+                toSemantic = semanticBySongId[b.songId]
+            )
+        }
         val pairScores = pairCosts.map { (1f - it).coerceIn(0f, 1f) }
         val averageScore = if (pairCosts.isEmpty()) {
             1f
@@ -157,7 +175,8 @@ object SmartReorderEngine {
     private fun orderTracks(
         tracks: List<TrackAudioProfile>,
         config: SmartReorderConfig,
-        anchorFirstTrack: Boolean
+        anchorFirstTrack: Boolean,
+        semanticBySongId: Map<String, TrackSemanticProfile>
     ): List<TrackAudioProfile> {
         val bounded = tracks.size > LARGE_LIBRARY_THRESHOLD
         if (anchorFirstTrack) {
@@ -169,7 +188,8 @@ object SmartReorderEngine {
                 analyzed = analyzedRest,
                 config = config,
                 pinnedFirst = first,
-                bounded = bounded
+                bounded = bounded,
+                semanticBySongId = semanticBySongId
             )
             return orderedAnalyzed + unanalyzedRest
         }
@@ -180,7 +200,8 @@ object SmartReorderEngine {
             analyzed = analyzed,
             config = config,
             pinnedFirst = null,
-            bounded = bounded
+            bounded = bounded,
+            semanticBySongId = semanticBySongId
         )
         return orderedAnalyzed + unanalyzed
     }
@@ -189,7 +210,8 @@ object SmartReorderEngine {
         analyzed: List<TrackAudioProfile>,
         config: SmartReorderConfig,
         pinnedFirst: TrackAudioProfile?,
-        bounded: Boolean
+        bounded: Boolean,
+        semanticBySongId: Map<String, TrackSemanticProfile>
     ): List<TrackAudioProfile> {
         if (analyzed.isEmpty()) {
             return if (pinnedFirst != null) listOf(pinnedFirst) else emptyList()
@@ -210,9 +232,10 @@ object SmartReorderEngine {
                         candidates = analyzed,
                         config = config,
                         targetProvider = null,
-                        bounded = bounded
+                        bounded = bounded,
+                        semanticBySongId = semanticBySongId
                     )
-                    refine(greedy, config, fixedPrefix = 1, bounded = bounded)
+                    refine(greedy, config, fixedPrefix = 1, bounded = bounded, semanticBySongId = semanticBySongId)
                 }
 
                 FlowMode.BUILD -> {
@@ -222,7 +245,8 @@ object SmartReorderEngine {
                         candidates = analyzed,
                         config = config,
                         targetProvider = curve,
-                        bounded = bounded
+                        bounded = bounded,
+                        semanticBySongId = semanticBySongId
                     )
                 }
 
@@ -233,7 +257,8 @@ object SmartReorderEngine {
                         candidates = analyzed,
                         config = config,
                         targetProvider = curve,
-                        bounded = bounded
+                        bounded = bounded,
+                        semanticBySongId = semanticBySongId
                     )
                 }
 
@@ -244,7 +269,8 @@ object SmartReorderEngine {
                         candidates = analyzed,
                         config = config,
                         targetProvider = curve,
-                        bounded = bounded
+                        bounded = bounded,
+                        semanticBySongId = semanticBySongId
                     )
                 }
             }
@@ -258,9 +284,10 @@ object SmartReorderEngine {
                     candidates = analyzed.filterNot { it === start },
                     config = config,
                     targetProvider = null,
-                    bounded = bounded
+                    bounded = bounded,
+                    semanticBySongId = semanticBySongId
                 )
-                refine(greedy, config, fixedPrefix = 0, bounded = bounded)
+                refine(greedy, config, fixedPrefix = 0, bounded = bounded, semanticBySongId = semanticBySongId)
             }
 
             FlowMode.BUILD -> {
@@ -271,7 +298,8 @@ object SmartReorderEngine {
                     candidates = analyzed.filterNot { it === start },
                     config = config,
                     targetProvider = curve,
-                    bounded = bounded
+                    bounded = bounded,
+                    semanticBySongId = semanticBySongId
                 )
             }
 
@@ -283,7 +311,8 @@ object SmartReorderEngine {
                     candidates = analyzed.filterNot { it === start },
                     config = config,
                     targetProvider = curve,
-                    bounded = bounded
+                    bounded = bounded,
+                    semanticBySongId = semanticBySongId
                 )
             }
 
@@ -296,7 +325,8 @@ object SmartReorderEngine {
                     candidates = analyzed.filterNot { it === start },
                     config = config,
                     targetProvider = curve,
-                    bounded = bounded
+                    bounded = bounded,
+                    semanticBySongId = semanticBySongId
                 )
             }
         }
@@ -307,12 +337,13 @@ object SmartReorderEngine {
         candidates: List<TrackAudioProfile>,
         config: SmartReorderConfig,
         targetProvider: ((position: Int, total: Int) -> Float)?,
-        bounded: Boolean
+        bounded: Boolean,
+        semanticBySongId: Map<String, TrackSemanticProfile>
     ): List<TrackAudioProfile> {
         return if (bounded) {
-            greedyOrderBounded(first, candidates, config, targetProvider)
+            greedyOrderBounded(first, candidates, config, targetProvider, semanticBySongId)
         } else {
-            greedyOrder(first, candidates, config, targetProvider)
+            greedyOrder(first, candidates, config, targetProvider, semanticBySongId)
         }
     }
 
@@ -320,12 +351,13 @@ object SmartReorderEngine {
         ordered: List<TrackAudioProfile>,
         config: SmartReorderConfig,
         fixedPrefix: Int,
-        bounded: Boolean
+        bounded: Boolean,
+        semanticBySongId: Map<String, TrackSemanticProfile>
     ): List<TrackAudioProfile> {
         return if (bounded) {
-            refineWithBoundedSwaps(ordered, config, fixedPrefix)
+            refineWithBoundedSwaps(ordered, config, fixedPrefix, semanticBySongId)
         } else {
-            refineWithSwaps(ordered, config, fixedPrefix)
+            refineWithSwaps(ordered, config, fixedPrefix, semanticBySongId)
         }
     }
 
@@ -333,7 +365,8 @@ object SmartReorderEngine {
         first: TrackAudioProfile,
         candidates: List<TrackAudioProfile>,
         config: SmartReorderConfig,
-        targetProvider: ((position: Int, total: Int) -> Float)?
+        targetProvider: ((position: Int, total: Int) -> Float)?,
+        semanticBySongId: Map<String, TrackSemanticProfile>
     ): List<TrackAudioProfile> {
         val result = ArrayList<TrackAudioProfile>(candidates.size + 1)
         result.add(first)
@@ -348,7 +381,14 @@ object SmartReorderEngine {
 
             for (index in remaining.indices) {
                 val candidate = remaining[index]
-                val cost = transitionCost(result.last(), candidate, config, target)
+                val cost = transitionCost(
+                    result.last(),
+                    candidate,
+                    config,
+                    target,
+                    fromSemantic = semanticBySongId[result.last().songId],
+                    toSemantic = semanticBySongId[candidate.songId]
+                )
                 val isBetter = cost < bestCost - EPSILON ||
                     (abs(cost - bestCost) <= EPSILON && candidate.songId < remaining[bestIndex].songId)
                 if (isBetter) {
@@ -371,7 +411,8 @@ object SmartReorderEngine {
         first: TrackAudioProfile,
         candidates: List<TrackAudioProfile>,
         config: SmartReorderConfig,
-        targetProvider: ((position: Int, total: Int) -> Float)?
+        targetProvider: ((position: Int, total: Int) -> Float)?,
+        semanticBySongId: Map<String, TrackSemanticProfile>
     ): List<TrackAudioProfile> {
         val result = ArrayList<TrackAudioProfile>(candidates.size + 1)
         result.add(first)
@@ -428,7 +469,14 @@ object SmartReorderEngine {
             var bestCost = Float.MAX_VALUE
             for (index in selected) {
                 val candidate = candidates[index]
-                val cost = transitionCost(last, candidate, config, target)
+                val cost = transitionCost(
+                    last,
+                    candidate,
+                    config,
+                    target,
+                    fromSemantic = semanticBySongId[last.songId],
+                    toSemantic = semanticBySongId[candidate.songId]
+                )
                 val isBetter = cost < bestCost - EPSILON ||
                     (abs(cost - bestCost) <= EPSILON &&
                         candidate.songId < candidates[bestIndex].songId)
@@ -489,7 +537,8 @@ object SmartReorderEngine {
     private fun refineWithSwaps(
         ordered: List<TrackAudioProfile>,
         config: SmartReorderConfig,
-        fixedPrefix: Int
+        fixedPrefix: Int,
+        semanticBySongId: Map<String, TrackSemanticProfile>
     ): List<TrackAudioProfile> {
         if (ordered.size <= fixedPrefix + 1) return ordered
 
@@ -500,7 +549,7 @@ object SmartReorderEngine {
             iterations++
             var bestI = -1
             var bestJ = -1
-            var bestCost = totalChainCost(current, config)
+            var bestCost = totalChainCost(current, config, semanticBySongId)
 
             for (i in fixedPrefix until current.size - 1) {
                 for (j in i + 1 until current.size) {
@@ -509,7 +558,7 @@ object SmartReorderEngine {
                     candidate[i] = candidate[j]
                     candidate[j] = tmp
 
-                    val cost = totalChainCost(candidate, config)
+                    val cost = totalChainCost(candidate, config, semanticBySongId)
                     if (cost < bestCost - EPSILON) {
                         bestCost = cost
                         bestI = i
@@ -534,7 +583,8 @@ object SmartReorderEngine {
     private fun refineWithBoundedSwaps(
         ordered: List<TrackAudioProfile>,
         config: SmartReorderConfig,
-        fixedPrefix: Int
+        fixedPrefix: Int,
+        semanticBySongId: Map<String, TrackSemanticProfile>
     ): List<TrackAudioProfile> {
         if (ordered.size <= fixedPrefix + 1) return ordered
         val current = ordered.toMutableList()
@@ -550,12 +600,24 @@ object SmartReorderEngine {
                     val affected = affectedEdges(i, j, current.size)
                     var oldCost = 0f
                     for (edge in affected) {
-                        oldCost += transitionCost(current[edge], current[edge + 1], config)
+                        oldCost += transitionCost(
+                            current[edge],
+                            current[edge + 1],
+                            config,
+                            fromSemantic = semanticBySongId[current[edge].songId],
+                            toSemantic = semanticBySongId[current[edge + 1].songId]
+                        )
                     }
                     swap(current, i, j)
                     var newCost = 0f
                     for (edge in affected) {
-                        newCost += transitionCost(current[edge], current[edge + 1], config)
+                        newCost += transitionCost(
+                            current[edge],
+                            current[edge + 1],
+                            config,
+                            fromSemantic = semanticBySongId[current[edge].songId],
+                            toSemantic = semanticBySongId[current[edge + 1].songId]
+                        )
                     }
                     swap(current, i, j)
                     val delta = newCost - oldCost
@@ -599,11 +661,18 @@ object SmartReorderEngine {
 
     private fun totalChainCost(
         tracks: List<TrackAudioProfile>,
-        config: SmartReorderConfig
+        config: SmartReorderConfig,
+        semanticBySongId: Map<String, TrackSemanticProfile>
     ): Float {
         var total = 0f
         for (i in 0 until tracks.size - 1) {
-            total += transitionCost(tracks[i], tracks[i + 1], config)
+            total += transitionCost(
+                tracks[i],
+                tracks[i + 1],
+                config,
+                fromSemantic = semanticBySongId[tracks[i].songId],
+                toSemantic = semanticBySongId[tracks[i + 1].songId]
+            )
         }
         return total
     }

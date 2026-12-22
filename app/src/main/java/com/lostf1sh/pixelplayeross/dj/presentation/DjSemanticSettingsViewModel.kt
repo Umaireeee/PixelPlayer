@@ -4,17 +4,28 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.lostf1sh.pixelplayeross.dj.data.semantic.DjSemanticRepository
 import com.lostf1sh.pixelplayeross.dj.data.semantic.SemanticEnrichmentState
+import com.lostf1sh.pixelplayeross.dj.data.semantic.VibePlaylistGenerator
+import com.lostf1sh.pixelplayeross.dj.domain.VibePreset
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
+data class VibePlaylistBuildUiState(
+    val isBuilding: Boolean = false,
+    val statusMessage: String? = null,
+    val isError: Boolean = false
+)
+
 @HiltViewModel
 class DjSemanticSettingsViewModel @Inject constructor(
-    private val semanticRepository: DjSemanticRepository
+    private val semanticRepository: DjSemanticRepository,
+    private val vibePlaylistGenerator: VibePlaylistGenerator
 ) : ViewModel() {
 
     val state: StateFlow<SemanticEnrichmentState> = semanticRepository
@@ -33,6 +44,9 @@ class DjSemanticSettingsViewModel @Inject constructor(
             initialValue = ""
         )
 
+    private val _playlistBuildState = MutableStateFlow(VibePlaylistBuildUiState())
+    val playlistBuildState: StateFlow<VibePlaylistBuildUiState> = _playlistBuildState.asStateFlow()
+
     fun saveConfig(apiKey: String, baseUrl: String, model: String) {
         viewModelScope.launch {
             semanticRepository.setApiKey(apiKey)
@@ -48,6 +62,46 @@ class DjSemanticSettingsViewModel @Inject constructor(
     fun clearCachedTags() {
         viewModelScope.launch {
             semanticRepository.clearCachedTags()
+        }
+    }
+
+    fun buildVibePlaylists() {
+        if (_playlistBuildState.value.isBuilding) return
+        viewModelScope.launch {
+            _playlistBuildState.value = VibePlaylistBuildUiState(isBuilding = true)
+            val result = vibePlaylistGenerator.buildOrUpdateVibePlaylists()
+            result.onSuccess { summary ->
+                if (summary.totalTracksPlaced == 0) {
+                    _playlistBuildState.value = VibePlaylistBuildUiState(
+                        isBuilding = false,
+                        statusMessage = "No tagged or analyzed tracks found yet.",
+                        isError = false
+                    )
+                } else {
+                    val breakdown = listOf(
+                        "Late Night" to (summary.countsByPreset[VibePreset.LATE_NIGHT] ?: 0),
+                        "Focus" to (summary.countsByPreset[VibePreset.FOCUS] ?: 0),
+                        "Groove" to (summary.countsByPreset[VibePreset.GROOVE] ?: 0),
+                        "Peak" to (summary.countsByPreset[VibePreset.PEAK] ?: 0)
+                    ).filter { it.second > 0 }.joinToString(", ") { "${it.first} ${it.second}" }
+                    val skippedNote = if (summary.skippedNonMusicCount > 0) {
+                        " · ${summary.skippedNonMusicCount} non-music skipped"
+                    } else {
+                        ""
+                    }
+                    _playlistBuildState.value = VibePlaylistBuildUiState(
+                        isBuilding = false,
+                        statusMessage = "Saved ${summary.countsByPreset.size} playlists (${summary.totalTracksPlaced} tracks: $breakdown$skippedNote)",
+                        isError = false
+                    )
+                }
+            }.onFailure { error ->
+                _playlistBuildState.value = VibePlaylistBuildUiState(
+                    isBuilding = false,
+                    statusMessage = error.message ?: "Failed to build vibe playlists.",
+                    isError = true
+                )
+            }
         }
     }
 }

@@ -89,4 +89,3 @@ jobs:
         with:
           name: euphoria-arm64-release-apk
           path: dist-apk/Euphoria-PixelPlayer-arm64-release.apk
-          compression-level: 0
