@@ -56,16 +56,28 @@ fun AiVibeTaggingCard(
     var modelDraft by rememberSaveable { mutableStateOf(DeepSeekConfig.DEFAULT_MODEL) }
     var showKey by rememberSaveable { mutableStateOf(false) }
     var showAdvanced by rememberSaveable { mutableStateOf(false) }
-    var syncedFromPrefs by rememberSaveable { mutableStateOf(false) }
+    var syncedApiKey by rememberSaveable { mutableStateOf(false) }
+    var syncedEndpoint by rememberSaveable { mutableStateOf(false) }
 
-    LaunchedEffect(savedApiKey, state.baseUrl, state.model) {
-        if (!syncedFromPrefs && (savedApiKey.isNotEmpty() || state.baseUrl.isNotEmpty())) {
+    LaunchedEffect(savedApiKey) {
+        if (!syncedApiKey && savedApiKey.isNotEmpty()) {
             apiKeyDraft = savedApiKey
-            baseUrlDraft = state.baseUrl
-            modelDraft = state.model
-            syncedFromPrefs = true
+            syncedApiKey = true
         }
     }
+
+    LaunchedEffect(state.baseUrl, state.model) {
+        if (
+            !syncedEndpoint &&
+            (state.baseUrl != DeepSeekConfig.DEFAULT_BASE_URL || state.model != DeepSeekConfig.DEFAULT_MODEL)
+        ) {
+            baseUrlDraft = state.baseUrl
+            modelDraft = state.model
+            syncedEndpoint = true
+        }
+    }
+
+    val hasUsableKey = state.hasApiKey || apiKeyDraft.trim().isNotEmpty()
 
     val statusText = when {
         state.isActive && state.total > 0 -> "Tagging ${state.done} / ${state.total} tracks..."
@@ -215,14 +227,16 @@ fun AiVibeTaggingCard(
             ) {
                 Button(
                     onClick = {
-                        viewModel.saveConfig(
-                            apiKey = apiKeyDraft,
-                            baseUrl = baseUrlDraft,
-                            model = modelDraft
-                        )
+                        if (apiKeyDraft.trim().isNotEmpty()) {
+                            viewModel.saveConfig(
+                                apiKey = apiKeyDraft,
+                                baseUrl = baseUrlDraft,
+                                model = modelDraft
+                            )
+                        }
                         viewModel.startTagging(forceRefresh = false)
                     },
-                    enabled = !state.isActive && apiKeyDraft.trim().isNotEmpty(),
+                    enabled = !state.isActive && hasUsableKey,
                     modifier = Modifier.weight(1f)
                 ) {
                     Text(if (state.cachedCount > 0) "Tag New Tracks" else "Tag Library")
@@ -231,14 +245,16 @@ fun AiVibeTaggingCard(
                 if (state.cachedCount > 0) {
                     OutlinedButton(
                         onClick = {
-                            viewModel.saveConfig(
-                                apiKey = apiKeyDraft,
-                                baseUrl = baseUrlDraft,
-                                model = modelDraft
-                            )
+                            if (apiKeyDraft.trim().isNotEmpty()) {
+                                viewModel.saveConfig(
+                                    apiKey = apiKeyDraft,
+                                    baseUrl = baseUrlDraft,
+                                    model = modelDraft
+                                )
+                            }
                             viewModel.startTagging(forceRefresh = true)
                         },
-                        enabled = !state.isActive && apiKeyDraft.trim().isNotEmpty()
+                        enabled = !state.isActive && hasUsableKey
                     ) {
                         Text("Re-tag All")
                     }

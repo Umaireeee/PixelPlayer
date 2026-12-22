@@ -900,12 +900,14 @@ class PlaylistViewModel @Inject constructor(
                     )
                 }
             }
-            val orderedIds = SmartReorderEngine.reorder(
-                tracks = audioProfiles,
-                config = config,
-                anchorFirstTrack = anchorFirst,
-                semanticBySongId = semanticById
-            ).orderedSongIds
+            val orderedIds = withContext(Dispatchers.Default) {
+                SmartReorderEngine.reorder(
+                    tracks = audioProfiles,
+                    config = config,
+                    anchorFirstTrack = anchorFirst,
+                    semanticBySongId = semanticById
+                ).orderedSongIds
+            }
             if (orderedIds.isEmpty()) return@launch
             var savedOrder: List<String>? = null
             val notOnServer = trackServerEdits(listOf(playlistId)) {
