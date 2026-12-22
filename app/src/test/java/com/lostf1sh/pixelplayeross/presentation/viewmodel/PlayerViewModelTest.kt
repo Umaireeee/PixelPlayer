@@ -20,6 +20,7 @@ import com.lostf1sh.pixelplayeross.data.preferences.ShuffleMode
 import com.lostf1sh.pixelplayeross.data.preferences.ThemePreferencesRepository
 import com.lostf1sh.pixelplayeross.data.preferences.UserPreferencesRepository
 import com.lostf1sh.pixelplayeross.data.repository.MusicRepository
+import com.lostf1sh.pixelplayeross.dj.data.analysis.DjAnalysisRepository
 import io.mockk.*
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
@@ -77,6 +78,7 @@ class PlayerViewModelTest {
     private val mockMusicRepository: MusicRepository = mockk()
     private val mockUserPreferencesRepository: UserPreferencesRepository = mockk(relaxed = true)
     private val mockThemePreferencesRepository: ThemePreferencesRepository = mockk(relaxed = true)
+    private val mockDjAnalysisRepository: DjAnalysisRepository = mockk(relaxed = true)
     private val mockAlbumArtThemeDao: AlbumArtThemeDao = mockk(relaxed = true)
     private val mockContext: Context = mockk(relaxed = true)
 
@@ -265,7 +267,8 @@ class PlayerViewModelTest {
             mockPlaylistSelectionStateHolder,
             sessionToken,
             mockMediaControllerFactory,
-            dispatchers
+            dispatchers,
+            mockDjAnalysisRepository
         )
     }
 
