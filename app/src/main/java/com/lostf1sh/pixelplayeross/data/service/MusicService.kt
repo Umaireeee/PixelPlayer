@@ -1586,7 +1586,7 @@ class MusicService : MediaLibraryService() {
             }
 
             if (isPlaying) {
-                replayGainProcessor.onPlaybackStarted(playPauseFadeDurationMs)
+                replayGainProcessor.onPlaybackStarted(playPauseFadeDurationMs.toLong())
                 replayGainProcessor.reapplyLastAppliedVolume(player)
                 rebindExternalAudioEffects(player)
             } else {
