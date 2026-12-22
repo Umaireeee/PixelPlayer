@@ -14,9 +14,6 @@ concurrency:
   group: euphoria-ci-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx6144m -XX:MaxMetaspaceSize=1024m -XX:+UseG1GC -XX:+ParallelRefParsingEnabled"
-
 jobs:
   test-dj:
     runs-on: ubuntu-latest
@@ -31,7 +28,7 @@ jobs:
           cache-read-only: false
       - run: chmod +x gradlew
       - name: Run DJ Unit Tests
-        run: ./gradlew :app:testDebugUnitTest --tests "com.lostf1sh.pixelplayeross.dj.*" --build-cache --console=plain
+        run: ./gradlew :app:testDebugUnitTest --tests "com.lostf1sh.pixelplayeross.dj.*" -Dorg.gradle.jvmargs="-Xmx6144m -XX:MaxMetaspaceSize=1024m -XX:+UseG1GC" --build-cache --console=plain
       - name: Print Failure Details
         if: failure()
         run: grep -rn "<failure" -A 10 app/build/test-results/testDebugUnitTest/ || true
@@ -54,6 +51,7 @@ jobs:
           ./gradlew :app:assembleRelease
           -Ppixelplayer.enableAbiSplits=true
           -Ppixelplayer.disableReleaseSigning=true
+          -Dorg.gradle.jvmargs="-Xmx6144m -XX:MaxMetaspaceSize=1024m -XX:+UseG1GC"
           --build-cache
           --console=plain
       - name: Sign arm64 Release APK
