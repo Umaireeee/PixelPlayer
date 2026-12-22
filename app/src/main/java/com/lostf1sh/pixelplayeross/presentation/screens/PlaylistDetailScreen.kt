@@ -200,6 +200,8 @@ import com.lostf1sh.pixelplayeross.data.model.PlaylistShapeType
 import com.lostf1sh.pixelplayeross.data.model.isSmartPlaylist
 import com.lostf1sh.pixelplayeross.data.jellyfin.playlist.JellyfinPlaylistWriteBack
 import com.lostf1sh.pixelplayeross.data.navidrome.playlist.NavidromePlaylistWriteBack
+import com.lostf1sh.pixelplayeross.dj.ui.BpmKeyBadgeRow
+import com.lostf1sh.pixelplayeross.dj.ui.SmartReorderBottomSheet
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -224,6 +226,7 @@ fun PlaylistDetailScreen(
     navController: NavController
 ) {
     val uiState by playlistViewModel.uiState.collectAsStateWithLifecycle()
+    val djProfiles by playlistViewModel.djProfiles.collectAsStateWithLifecycle()
     val playbackHighlightState = playerViewModel.playbackHighlightState.collectAsStateWithLifecycle()
     val hasCurrentSong by playerViewModel.hasCurrentSongState.collectAsStateWithLifecycle()
     val selection = remember(playlistId) { DetailSongSelection<Pair<Int, String>>() }
@@ -289,6 +292,7 @@ fun PlaylistDetailScreen(
     var showSongInfoBottomSheet by remember { mutableStateOf(false) }
     var showPlaylistOptionsSheet by remember { mutableStateOf(false) }
     var showPlaylistEqSheet by remember { mutableStateOf(false) }
+    var showSmartReorderSheet by remember { mutableStateOf(false) }
     var showEditPlaylistDialog by remember { mutableStateOf(false) }
     var showDeleteConfirmation by remember { mutableStateOf(false) }
 
@@ -541,6 +545,17 @@ fun PlaylistDetailScreen(
                     }
                 },
                 actions = {
+                    if (isEditablePlaylist && songsInPlaylist.isNotEmpty()) {
+                        IconButton(
+                            enabled = !isSelectionMode,
+                            onClick = { showSmartReorderSheet = true }
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.GraphicEq,
+                                contentDescription = "Smart Reorder"
+                            )
+                        }
+                    }
                     IconButton(
                         enabled = !isSelectionMode,
                         onClick = {
@@ -987,7 +1002,8 @@ fun PlaylistDetailScreen(
                                             ?.let { { it(song) } },
                                         modifier = Modifier.fillMaxWidth()
                                     ) { rowModifier ->
-                                        QueuePlaylistSongItem(
+                                        val djProfile = djProfiles[song.id]
+                                        Column(
                                             modifier = rowModifier
                                                 .fillMaxWidth()
                                                 .padding(horizontal = 0.dp)
@@ -995,69 +1011,87 @@ fun PlaylistDetailScreen(
                                                     val s = scaleState.value
                                                     scaleX = s
                                                     scaleY = s
-                                                },
-                                            onClick = {
-                                                if (isSelectionMode) {
-                                                    selection.toggle(selectionKey)
-                                                } else {
-                                                    playerViewModel.onSongListTapPlaySongs(
-                                                        localReorderableSongs,
-                                                        song,
-                                                        currentPlaylist.name,
-                                                        currentPlaylist.id
-                                                    )
                                                 }
-                                            },
-                                            onLongClick = if (!isReorderModeEnabled && !isRemoveModeEnabled) {
-                                                { selection.toggle(selectionKey) }
-                                            } else null,
-                                            song = song,
-                                            isCurrentSong = playbackUiState.isCurrentSong,
-                                            isPlaying = playbackUiState.isPlaying,
-                                            isDragging = isDragging,
-                                            onRemoveClick = {
-                                                if (isEditablePlaylist) {
-                                                    currentPlaylist.let {
-                                                        playlistViewModel.removeSongFromPlaylist(it.id, song.id)
+                                        ) {
+                                            QueuePlaylistSongItem(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                onClick = {
+                                                    if (isSelectionMode) {
+                                                        selection.toggle(selectionKey)
+                                                    } else {
+                                                        playerViewModel.onSongListTapPlaySongs(
+                                                            localReorderableSongs,
+                                                            song,
+                                                            currentPlaylist.name,
+                                                            currentPlaylist.id
+                                                        )
+                                                    }
+                                                },
+                                                onLongClick = if (!isReorderModeEnabled && !isRemoveModeEnabled) {
+                                                    { selection.toggle(selectionKey) }
+                                                } else null,
+                                                song = song,
+                                                isCurrentSong = playbackUiState.isCurrentSong,
+                                                isPlaying = playbackUiState.isPlaying,
+                                                isDragging = isDragging,
+                                                onRemoveClick = {
+                                                    if (isEditablePlaylist) {
+                                                        currentPlaylist.let {
+                                                            playlistViewModel.removeSongFromPlaylist(it.id, song.id)
+                                                        }
+                                                    }
+                                                },
+                                                isFromPlaylist = true,
+                                                selectionChecked = if (isSelectionMode) selectionKey in selection.keys else null,
+                                                isReorderModeEnabled = isReorderModeEnabled,
+                                                isDragHandleVisible = isReorderModeEnabled && isEditablePlaylist,
+                                                isRemoveButtonVisible = isRemoveModeEnabled && isEditablePlaylist,
+                                                onMoreOptionsClick = stableOnMoreOptionsClick,
+                                                dragHandle = {
+                                                    IconButton(
+                                                        onClick = {},
+                                                        modifier = Modifier
+                                                            .draggableHandle(
+                                                                onDragStarted = {
+                                                                    performAppCompatHapticFeedback(
+                                                                        view,
+                                                                        appHapticsConfig,
+                                                                        HapticFeedbackConstantsCompat.GESTURE_START
+                                                                    )
+                                                                },
+                                                                onDragStopped = {
+                                                                    performAppCompatHapticFeedback(
+                                                                        view,
+                                                                        appHapticsConfig,
+                                                                        HapticFeedbackConstantsCompat.GESTURE_END
+                                                                    )
+                                                                }
+                                                            )
+                                                            .size(40.dp)
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.DragIndicator,
+                                                            contentDescription = reorderSongCd,
+                                                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                                        )
                                                     }
                                                 }
-                                            },
-                                            isFromPlaylist = true,
-                                            selectionChecked = if (isSelectionMode) selectionKey in selection.keys else null,
-                                            isReorderModeEnabled = isReorderModeEnabled,
-                                            isDragHandleVisible = isReorderModeEnabled && isEditablePlaylist,
-                                            isRemoveButtonVisible = isRemoveModeEnabled && isEditablePlaylist,
-                                            onMoreOptionsClick = stableOnMoreOptionsClick,
-                                            dragHandle = {
-                                                IconButton(
-                                                    onClick = {},
-                                                    modifier = Modifier
-                                                        .draggableHandle(
-                                                            onDragStarted = {
-                                                                performAppCompatHapticFeedback(
-                                                                    view,
-                                                                    appHapticsConfig,
-                                                                    HapticFeedbackConstantsCompat.GESTURE_START
-                                                                )
-                                                            },
-                                                            onDragStopped = {
-                                                                performAppCompatHapticFeedback(
-                                                                    view,
-                                                                    appHapticsConfig,
-                                                                    HapticFeedbackConstantsCompat.GESTURE_END
-                                                                )
-                                                            }
-                                                        )
-                                                        .size(40.dp)
-                                                ) {
-                                                    Icon(
-                                                        imageVector = Icons.Rounded.DragIndicator,
-                                                        contentDescription = reorderSongCd,
-                                                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                            if (djProfile != null &&
+                                                (djProfile.bpm > 0f || djProfile.camelotKey != null)
+                                            ) {
+                                                BpmKeyBadgeRow(
+                                                    bpm = djProfile.bpm.takeIf { it > 0f },
+                                                    camelotKey = djProfile.camelotKey,
+                                                    modifier = Modifier.padding(
+                                                        start = 78.dp,
+                                                        end = 16.dp,
+                                                        top = 1.dp,
+                                                        bottom = 6.dp
                                                     )
-                                                }
+                                                )
                                             }
-                                        )
+                                        }
                                     }
                                 }
                             }
@@ -1306,6 +1340,20 @@ fun PlaylistDetailScreen(
             playlistId = playlistId,
             playlistName = currentPlaylist?.name,
             onDismiss = { showPlaylistEqSheet = false }
+        )
+    }
+
+    if (showSmartReorderSheet && currentPlaylist != null) {
+        val playlist = currentPlaylist
+        SmartReorderBottomSheet(
+            songs = songsInPlaylist,
+            profiles = djProfiles,
+            onDismiss = { showSmartReorderSheet = false },
+            onScanUnanalyzed = { playlistViewModel.triggerDjAnalysisScan() },
+            onApply = { config, anchorFirst ->
+                playlistViewModel.smartReorderPlaylist(playlist.id, config, anchorFirst)
+                showSmartReorderSheet = false
+            }
         )
     }
 

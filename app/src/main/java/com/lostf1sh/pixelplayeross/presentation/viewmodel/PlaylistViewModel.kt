@@ -20,6 +20,10 @@ import com.lostf1sh.pixelplayeross.data.playlist.M3uManager
 import com.lostf1sh.pixelplayeross.data.playlist.SmartPlaylistBuilder
 import com.lostf1sh.pixelplayeross.data.preferences.PlaylistPreferencesRepository
 import com.lostf1sh.pixelplayeross.data.repository.MusicRepository
+import com.lostf1sh.pixelplayeross.dj.data.analysis.DjAnalysisRepository
+import com.lostf1sh.pixelplayeross.dj.domain.SmartReorderConfig
+import com.lostf1sh.pixelplayeross.dj.domain.SmartReorderEngine
+import com.lostf1sh.pixelplayeross.dj.domain.TrackAudioProfile
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -30,6 +34,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -81,6 +86,7 @@ class PlaylistViewModel @Inject constructor(
     private val m3uManager: M3uManager,
     private val serverPlaylists: NavidromePlaylistWriteBack,
     private val jellyfinPlaylists: JellyfinPlaylistWriteBack,
+    private val djAnalysisRepository: DjAnalysisRepository,
     @ApplicationContext private val context: Context
 ) : ViewModel() {
 
@@ -109,6 +115,11 @@ class PlaylistViewModel @Inject constructor(
 
     private val _uiState = MutableStateFlow(PlaylistUiState())
     val uiState: StateFlow<PlaylistUiState> = _uiState.asStateFlow()
+
+    val djProfiles: StateFlow<Map<String, TrackAudioProfile>> = djAnalysisRepository
+        .observeProfiles()
+        .map { profiles -> profiles.associateBy { it.songId } }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
 
     private val _playlistCreationEvent = MutableSharedFlow<Boolean>(
         extraBufferCapacity = 1,
@@ -822,6 +833,73 @@ class PlaylistViewModel @Inject constructor(
                         playlistOrderModes = updatedModes
                     )
                 }
+            }
+        }
+    }
+
+    fun triggerDjAnalysisScan() {
+        djAnalysisRepository.triggerBackgroundScan()
+    }
+
+    fun smartReorderPlaylist(playlistId: String, config: SmartReorderConfig, anchorFirst: Boolean) {
+        if (isFolderPlaylistId(playlistId)) return
+        val currentPlaylist = _uiState.value.currentPlaylistDetails ?: return
+        if (currentPlaylist.id != playlistId || !isSongListEditable(currentPlaylist)) return
+        viewModelScope.launch {
+            val songIds = currentPlaylist.songIds.ifEmpty {
+                _uiState.value.currentPlaylistSongs.map { it.id }
+            }
+            if (songIds.isEmpty()) return@launch
+            val profilesById = withContext(Dispatchers.IO) {
+                djAnalysisRepository.getProfilesForSongs(songIds)
+            }
+            val audioProfiles = songIds.map { songId ->
+                profilesById[songId] ?: TrackAudioProfile(
+                    songId = songId,
+                    bpm = 0f,
+                    camelotKey = null,
+                    energy = 0f,
+                    lufs = -14f,
+                    durationMs = 0L,
+                    introEndMs = 0L,
+                    outroStartMs = 0L,
+                    peakDropMs = 0L
+                )
+            }
+            val orderedIds = SmartReorderEngine.reorder(
+                tracks = audioProfiles,
+                config = config,
+                anchorFirstTrack = anchorFirst
+            ).orderedSongIds
+            if (orderedIds.isEmpty()) return@launch
+            var savedOrder: List<String>? = null
+            val notOnServer = trackServerEdits(listOf(playlistId)) {
+                savedOrder = playlistPreferencesRepository.reorderSongsInPlaylist(playlistId, orderedIds)
+            }
+            showSongsNotOnServer(notOnServer)
+            val fullOrder = savedOrder
+            if (fullOrder == null) {
+                Timber.tag("PlaylistVM").w("Smart reorder of playlist $playlistId rejected; reloading it.")
+                if (_uiState.value.currentPlaylistDetails?.id == playlistId) {
+                    loadPlaylistDetails(playlistId)
+                }
+                return@launch
+            }
+            playlistPreferencesRepository.setPlaylistSongOrderMode(playlistId, MANUAL_ORDER_MODE)
+            _uiState.update {
+                val updatedModes = it.playlistOrderModes + (playlistId to PlaylistSongsOrderMode.Manual)
+                val details = it.currentPlaylistDetails
+                if (details?.id != playlistId) {
+                    return@update it.copy(playlistOrderModes = updatedModes)
+                }
+                val songsById = it.currentPlaylistSongs.associateBy { song -> song.id }
+                val reorderedSongs = fullOrder.mapNotNull { id -> songsById[id] }
+                it.copy(
+                    currentPlaylistDetails = details.copy(songIds = fullOrder),
+                    currentPlaylistSongs = reorderedSongs,
+                    playlistSongsOrderMode = PlaylistSongsOrderMode.Manual,
+                    playlistOrderModes = updatedModes
+                )
             }
         }
     }
