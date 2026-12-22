@@ -8,6 +8,7 @@ import com.lostf1sh.pixelplayeross.utils.MediaItemBuilder
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import timber.log.Timber
@@ -54,6 +55,13 @@ class ReplayGainProcessor(
     private var lastAppliedVolume: Float? = null
     // MediaId for which lastAppliedVolume was computed.
     private var lastMediaId: String? = null
+    // While a pause/fade/focus-loss is in progress, player.volume echoes are fade
+    // ramps or ducking, never a user gesture; they must not change userSelectedVolume.
+    private var userVolumeCaptureSuppressed = false
+    private var userVolumeCaptureResumeJob: Job? = null
+
+    private fun safeUserVolume(): Float =
+        userSelectedVolume.takeIf { it.isFinite() && it > 0f } ?: 1f
 
     fun setEnabled(value: Boolean) {
         if (enabled == value) return
@@ -61,7 +69,7 @@ class ReplayGainProcessor(
         if (!value) {
             clearAppliedReplayGainState()
             if (!engine.isTransitionRunning()) {
-                setPlayerVolume(engine.masterPlayer, userSelectedVolume)
+                setPlayerVolume(engine.masterPlayer, safeUserVolume())
             }
         }
     }
@@ -72,11 +80,40 @@ class ReplayGainProcessor(
 
     /** Seeds the user-selected volume from the player's current volume on startup. */
     fun captureUserVolume(volume: Float) {
+        if (!volume.isFinite() || volume <= 0f) return
         userSelectedVolume = volume.coerceIn(0f, 1f)
+    }
+
+    /** Freezes user-volume capture while playback is pausing/paused or losing focus. */
+    fun onPlaybackPaused() {
+        userVolumeCaptureResumeJob?.cancel()
+        userVolumeCaptureResumeJob = null
+        userVolumeCaptureSuppressed = true
+    }
+
+    /**
+     * Re-enables user-volume capture once the resume fade has finished, so fade-in
+     * ramps are not mistaken for a user volume change.
+     */
+    fun onPlaybackStarted(fadeDurationMs: Long = 0L) {
+        userVolumeCaptureResumeJob?.cancel()
+        if (fadeDurationMs <= 0L) {
+            userVolumeCaptureSuppressed = false
+            userVolumeCaptureResumeJob = null
+            return
+        }
+        userVolumeCaptureSuppressed = true
+        userVolumeCaptureResumeJob = scope.launch {
+            delay(fadeDurationMs + 50L)
+            userVolumeCaptureSuppressed = false
+            userVolumeCaptureResumeJob = null
+        }
     }
 
     fun cancel() {
         job?.cancel()
+        userVolumeCaptureResumeJob?.cancel()
+        userVolumeCaptureResumeJob = null
     }
 
     /**
@@ -86,6 +123,9 @@ class ReplayGainProcessor(
      */
     fun onPlayerVolumeChanged(volume: Float) {
         if (engine.isTransitionRunning()) return
+        if (userVolumeCaptureSuppressed) return
+        if (!engine.masterPlayer.isPlaying) return
+        if (!volume.isFinite() || volume <= 0f) return
         val expected = expectedVolume
         if (expected != null && abs(expected - volume) < 0.001f) {
             expectedVolume = null
@@ -117,10 +157,12 @@ class ReplayGainProcessor(
         if (engine.isTransitionRunning()) return
         if (!enabled) {
             clearAppliedReplayGainState()
-            setPlayerVolume(player, userSelectedVolume)
+            setPlayerVolume(player, safeUserVolume())
             return
         }
-        lastAppliedVolume?.let { setPlayerVolume(player, it) }
+        val volume = lastAppliedVolume?.takeIf { it.isFinite() && it > 0f }
+            ?: safeUserVolume()
+        setPlayerVolume(player, volume)
     }
 
     /**
@@ -153,7 +195,7 @@ class ReplayGainProcessor(
             if (!enabled) {
                 clearAppliedReplayGainState()
                 if (!engine.isTransitionRunning()) {
-                    setPlayerVolume(engine.masterPlayer, userSelectedVolume)
+                    setPlayerVolume(engine.masterPlayer, safeUserVolume())
                 }
             }
             return
@@ -162,7 +204,7 @@ class ReplayGainProcessor(
         if (!enabled) {
             clearAppliedReplayGainState()
             if (!engine.isTransitionRunning()) {
-                setPlayerVolume(engine.masterPlayer, userSelectedVolume)
+                setPlayerVolume(engine.masterPlayer, safeUserVolume())
             }
             return
         }
@@ -174,7 +216,7 @@ class ReplayGainProcessor(
         if (filePath.isNullOrBlank()) {
             Timber.tag(TAG).d("ReplayGain: No file path for track, keeping user-selected volume")
             if (!engine.isTransitionRunning()) {
-                setPlayerVolume(engine.masterPlayer, userSelectedVolume)
+                setPlayerVolume(engine.masterPlayer, safeUserVolume())
             }
             return
         }
@@ -269,8 +311,9 @@ class ReplayGainProcessor(
 
         if (!enabled) {
             clearAppliedReplayGainState()
-            setPlayerVolume(player, userSelectedVolume)
-            Timber.tag(TAG).d("ReplayGain: Transition finished, RG disabled — restored userSelectedVolume=%.2f", userSelectedVolume)
+            val restoredVolume = safeUserVolume()
+            setPlayerVolume(player, restoredVolume)
+            Timber.tag(TAG).d("ReplayGain: Transition finished, RG disabled — restored userSelectedVolume=%.2f", restoredVolume)
             return
         }
 

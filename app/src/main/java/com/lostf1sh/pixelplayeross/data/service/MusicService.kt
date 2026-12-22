@@ -454,7 +454,10 @@ class MusicService : MediaLibraryService() {
             fadeDurationMsProvider = { playPauseFadeDurationMs },
             // The session presents only one of the engine's players during a crossfade;
             // a pause/stop must cancel the transition so the other one stops too.
-            onPauseOrStopRequested = { engine.cancelTransitionOnPauseOrStop() }
+            onPauseOrStopRequested = {
+                replayGainProcessor.onPlaybackPaused()
+                engine.cancelTransitionOnPauseOrStop()
+            }
         )
         val mappingPlayer = MappingPlayer(
             innerPlayer = fadingPlayer,
@@ -1531,6 +1534,30 @@ class MusicService : MediaLibraryService() {
     private var consecutivePlaybackErrors = 0
     private val maxConsecutivePlaybackErrors = 5
 
+    private var lastExternalEffectsRebindSessionId = 0
+    private var lastExternalEffectsRebindAtMs = 0L
+
+    /**
+     * Re-announces the active audio session when playback starts or resumes. Another app
+     * playing in between can leave external effect apps (Wavelet, V4A, ...) detached even
+     * though our session id is unchanged, so bypass the open() dedup here.
+     */
+    private fun rebindExternalAudioEffects(player: Player) {
+        val sessionId = runCatching { player.audioSessionId }.getOrDefault(0)
+        if (sessionId <= 0) return
+        val now = SystemClock.elapsedRealtime()
+        // playWhenReady and isPlaying both fire for one resume; only announce once.
+        if (sessionId == lastExternalEffectsRebindSessionId &&
+            now - lastExternalEffectsRebindAtMs < 1_000L
+        ) {
+            return
+        }
+        lastExternalEffectsRebindSessionId = sessionId
+        lastExternalEffectsRebindAtMs = now
+        engine.setExternalAudioEffectsActive(true)
+        externalAudioEffectSession.reopen(sessionId)
+    }
+
     private val playerListener = object : Player.Listener {
         override fun onVolumeChanged(volume: Float) {
             replayGainProcessor.onPlayerVolumeChanged(volume)
@@ -1559,7 +1586,11 @@ class MusicService : MediaLibraryService() {
             }
 
             if (isPlaying) {
+                replayGainProcessor.onPlaybackStarted(playPauseFadeDurationMs)
                 replayGainProcessor.reapplyLastAppliedVolume(player)
+                rebindExternalAudioEffects(player)
+            } else {
+                replayGainProcessor.onPlaybackPaused()
             }
             lyricsWidgetUpdater.onPlaybackChanged()
             requestWidgetFullUpdate(force = true)
@@ -1568,6 +1599,10 @@ class MusicService : MediaLibraryService() {
         }
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            if (!playWhenReady) replayGainProcessor.onPlaybackPaused()
+            if (playWhenReady) {
+                rebindExternalAudioEffects(mediaSession?.player ?: engine.masterPlayer)
+            }
             when {
                 playWhenReady -> clearHeadsetReconnectResume()
                 !resumeOnHeadsetReconnectEnabled -> clearHeadsetReconnectResume()

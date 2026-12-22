@@ -36,18 +36,29 @@ class ExternalAudioEffectSession @Inject constructor(
 
     /**
      * Announces [audioSessionId] as available for external effects, closing any previously
-     * announced session first. Safe to call repeatedly with the same id.
+     * announced session first. Safe to call repeatedly with the same id unless [force] is set,
+     * which re-broadcasts the open action so external EQs can rebind after another app took
+     * over the audio session.
      */
     @Synchronized
-    fun open(audioSessionId: Int) {
+    fun open(audioSessionId: Int, force: Boolean = false) {
         if (audioSessionId <= 0) return
-        if (openedSessionId == audioSessionId) return
+        if (openedSessionId == audioSessionId && !force) return
 
         openedSessionId?.let { previous ->
             broadcast(AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION, previous)
         }
         openedSessionId = audioSessionId
         broadcast(AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION, audioSessionId)
+    }
+
+    /**
+     * Re-announces the current session even when its id did not change, e.g. when playback
+     * resumes after another app played audio and external effect apps may have detached.
+     */
+    @Synchronized
+    fun reopen(audioSessionId: Int) {
+        open(audioSessionId, force = true)
     }
 
     /**

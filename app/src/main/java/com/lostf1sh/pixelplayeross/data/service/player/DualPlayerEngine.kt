@@ -775,6 +775,18 @@ class DualPlayerEngine @Inject constructor(
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private var audioFocusRequest: AudioFocusRequest? = null
     private var isFocusLossPause = false
+    /** True while the last known focus state is lost, so resume re-requests focus. */
+    private var audioFocusLost = false
+    /**
+     * Another app took audio focus/audio output while we were paused. ExoPlayer's old
+     * AudioTrack can survive in a silent STATE_READY after that, so the next resume rebuilds
+     * the player (fresh AudioTrack and audio sink) instead of trusting it.
+     */
+    private var pendingAudioTrackResetAfterFocusLoss = false
+    /** Audible volume captured before focus loss; restored if the player came back at 0f. */
+    private var volumeBeforeFocusLoss: Float? = null
+    /** Last offload enablement applied to each player, to avoid redundant live sink resets. */
+    private val appliedOffloadEnabled = java.util.WeakHashMap<ExoPlayer, Boolean>()
     private var lastPlayWhenReadyAtMs: Long = 0L
     private var lastPlayingAtMs: Long = 0L
     private var lastSeekAtMs: Long = 0L
@@ -796,13 +808,17 @@ class DualPlayerEngine @Inject constructor(
         when (focusChange) {
             AudioManager.AUDIOFOCUS_LOSS -> {
                 Timber.tag("TransitionDebug").d("AudioFocus LOSS. Pausing.")
+                rememberVolumeBeforeFocusLoss()
                 isFocusLossPause = false
+                audioFocusLost = true
+                pendingAudioTrackResetAfterFocusLoss = true
                 playerA.playWhenReady = false
                 playerB?.playWhenReady = false
                 abandonAudioFocus()
             }
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
-                Timber.tag("TransitionDebug").d("AudioFocus LOSS_TRANSIENT. Pausing.")
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                Timber.tag("TransitionDebug").d("AudioFocus LOSS_TRANSIENT/CAN_DUCK. Pausing.")
                 val auxiliaryPlayer = playerB
                 isFocusLossPause = shouldResumeAfterTransientAudioFocusLoss(
                     masterPlayWhenReady = playerA.playWhenReady,
@@ -811,17 +827,76 @@ class DualPlayerEngine @Inject constructor(
                     auxiliaryPlayWhenReady = auxiliaryPlayer?.playWhenReady == true,
                     auxiliaryIsPlaying = auxiliaryPlayer?.isPlaying == true
                 )
+                if (isFocusLossPause) rememberVolumeBeforeFocusLoss()
+                audioFocusLost = true
+                pendingAudioTrackResetAfterFocusLoss = true
                 playerA.playWhenReady = false
                 auxiliaryPlayer?.playWhenReady = false
             }
             AudioManager.AUDIOFOCUS_GAIN -> {
                 Timber.tag("TransitionDebug").d("AudioFocus GAIN. Resuming if paused by loss.")
+                audioFocusLost = false
                 if (isFocusLossPause) {
                     isFocusLossPause = false
+                    if (transitionRunning) {
+                        playerB?.let { restoreAudibleVolumeAfterFocusLoss(it) }
+                    }
+                    restoreAudibleVolumeAfterFocusLoss()
                     playerA.playWhenReady = true
-                    if (transitionRunning) playerB?.playWhenReady = true
+                    if (transitionRunning) {
+                        playerB?.playWhenReady = true
+                    }
                 }
             }
+        }
+    }
+
+    /** Captures an audible volume to restore if focus loss/resume leaves the player at 0f. */
+    private fun rememberVolumeBeforeFocusLoss() {
+        if (!::playerA.isInitialized) return
+        val current = playerA.volume
+        volumeBeforeFocusLoss = when {
+            current.isFinite() && current > 0f -> current
+            volumeBeforeFocusLoss != null && volumeBeforeFocusLoss!! > 0f -> volumeBeforeFocusLoss
+            else -> 1f
+        }
+    }
+
+    /** Restores a non-zero playback volume after focus loss or a paused fade-out. */
+    private fun restoreAudibleVolumeAfterFocusLoss() {
+        val target = volumeBeforeFocusLoss?.takeIf { it.isFinite() && it > 0f } ?: 1f
+        if (::playerA.isInitialized && playerA.volume <= 0f) {
+            playerA.volume = target
+        }
+        if (transitionRunning) {
+            playerB?.takeIf { it.mediaItemCount > 0 && it.volume <= 0f }?.volume = target
+        }
+        volumeBeforeFocusLoss = null
+    }
+
+    private fun restoreAudibleVolumeAfterFocusLoss(player: Player) {
+        val target = volumeBeforeFocusLoss?.takeIf { it.isFinite() && it > 0f } ?: 1f
+        if (player.volume <= 0f) {
+            player.volume = target
+        }
+    }
+
+    /**
+     * Rebuilds the master player on the first resume after audio focus was lost elsewhere.
+     * Re-applying offload preferences or re-announcing the effect session on the old player
+     * is not enough on devices where its AudioTrack stays in a silent STATE_READY; a fresh
+     * player creates a new AudioTrack and audio sink at the same position.
+     */
+    private fun recoverAudioOutputAfterFocusLossIfNeeded(player: ExoPlayer) {
+        if (!pendingAudioTrackResetAfterFocusLoss) return
+        if (player !== playerA || !player.playWhenReady) return
+        pendingAudioTrackResetAfterFocusLoss = false
+        scope.launch {
+            if (isReleased || player !== playerA || !playerA.playWhenReady) return@launch
+            rebuildPlayersPreservingMasterState(
+                logMessage = "Resetting audio output after audio focus loss",
+                preserveExactPosition = true
+            )
         }
     }
 
@@ -830,6 +905,12 @@ class DualPlayerEngine @Inject constructor(
             if (playWhenReady) {
                 lastPlayWhenReadyAtMs = SystemClock.elapsedRealtime()
                 requestAudioFocus()
+                if (playerA.playWhenReady) {
+                    if (pendingAudioTrackResetAfterFocusLoss || audioFocusLost || volumeBeforeFocusLoss != null) {
+                        restoreAudibleVolumeAfterFocusLoss()
+                    }
+                    recoverAudioOutputAfterFocusLossIfNeeded(playerA)
+                }
                 scheduleAudioOffloadFallbackIfNeeded(playerA)
             } else {
                 cancelAudioOffloadFallback()
@@ -1162,7 +1243,8 @@ class DualPlayerEngine @Inject constructor(
     }
 
     private fun requestAudioFocus() {
-        if (audioFocusRequest != null) return
+        if (audioFocusRequest != null && !audioFocusLost) return
+        if (audioFocusRequest != null) abandonAudioFocus()
 
         val attributes = android.media.AudioAttributes.Builder()
             .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
@@ -1179,15 +1261,18 @@ class DualPlayerEngine @Inject constructor(
         when (result) {
             AudioManager.AUDIOFOCUS_REQUEST_GRANTED -> {
                 audioFocusRequest = request
+                audioFocusLost = false
             }
             AudioManager.AUDIOFOCUS_REQUEST_DELAYED -> {
                 audioFocusRequest = request
+                audioFocusLost = true
                 isFocusLossPause = true
                 playerA.playWhenReady = false
                 if (transitionRunning) playerB?.playWhenReady = false
             }
             else -> {
                 Timber.tag("TransitionDebug").w("AudioFocus Request Failed: $result")
+                audioFocusLost = true
                 playerA.playWhenReady = false
             }
         }
@@ -1429,11 +1514,15 @@ class DualPlayerEngine @Inject constructor(
             sourcePlayer.currentPosition.takeIf { it > 5_000L } ?: 0L
         }
         val transitionWasRunning = transitionRunning
-        val stableVolume = when {
+        val candidateVolume = when {
             useAuxiliaryPlayer -> incomingTrackReplayGainVolume ?: 1f
             transitionWasRunning -> volumeBeforeTransition ?: sourcePlayer.volume
             else -> sourcePlayer.volume
         }
+        // Never carry a 0f pause-fade/focus-loss volume into the replacement player.
+        val stableVolume = candidateVolume.takeIf { it.isFinite() && it > 0f }
+            ?: volumeBeforeFocusLoss?.takeIf { it.isFinite() && it > 0f }
+            ?: 1f
 
         return PlayerRebuildState(
             mediaItems = mediaItems,
@@ -1729,13 +1818,16 @@ class DualPlayerEngine @Inject constructor(
     }
 
     private fun applyAudioOffloadPreferences(player: ExoPlayer) {
+        val offloadEnabled = audioOffloadEnabledForCurrentMode
+        if (appliedOffloadEnabled[player] == offloadEnabled) return
+        appliedOffloadEnabled[player] = offloadEnabled
         // Gapless support is required, not optional: on a HAL that only advertises plain
         // offload, the data written ahead for the next item is dropped at the automatic
         // transition and the track starts seconds in. Devices without gapless offload fall
         // back to the regular PCM path instead.
         val offloadPreferences = TrackSelectionParameters.AudioOffloadPreferences.Builder()
             .setAudioOffloadMode(
-                if (audioOffloadEnabledForCurrentMode) {
+                if (offloadEnabled) {
                     TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_ENABLED
                 } else {
                     TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_DISABLED
@@ -2178,13 +2270,17 @@ class DualPlayerEngine @Inject constructor(
      * edits and other cancellations.
      */
     private fun restoreVolumeBeforeTransition() {
-        volumeBeforeTransition?.let { playerA.volume = it }
+        volumeBeforeTransition?.let {
+            playerA.volume = it.takeIf { v -> v.isFinite() && v > 0f } ?: 1f
+        }
         volumeBeforeTransition = null
     }
 
     fun performTransition(settings: TransitionSettings) {
         transitionJob?.cancel()
-        if (volumeBeforeTransition == null) volumeBeforeTransition = playerA.volume
+        if (volumeBeforeTransition == null) {
+            volumeBeforeTransition = playerA.volume.takeIf { it.isFinite() && it > 0f } ?: 1f
+        }
         val transitionRunId = transitionRunTracker.start()
         transitionRunning = true
         auxiliaryPlayerPresented = false
