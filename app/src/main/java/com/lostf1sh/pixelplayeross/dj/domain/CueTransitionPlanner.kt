@@ -15,24 +15,27 @@ data class CueTransitionPlan(
     val incomingStartPositionMs: Long,
     val resolvedPreset: TransitionPreset,
     val useBassSwap: Boolean,
+    val useEqualPower: Boolean = false,
     val incomingGainScale: Float?
 )
 
 /**
- * Pure cue-aligned transition planner. Combines cached v3 DSP cues (outroStartMs, introEndMs,
- * BPM, Camelot key, energy, LUFS) with the user's chosen TransitionPreset to shape musical,
- * loudness-matched transitions.
+ * Pure cue-aligned transition planner. Combines cached v3 DSP metrics (BPM, Camelot key,
+ * energy, LUFS, and validated tail cues) with the user's chosen TransitionPreset to shape
+ * tight, musical, loudness-matched transitions without cutting songs short.
  */
 object CueTransitionPlanner {
 
-    private const val MIN_VALID_CUE_RATIO = 0.55f
-    private const val MAX_VALID_OUTRO_RATIO = 0.97f
-    private const val MAX_INCOMING_LEAD_TRIM_MS = 12_000L
-    private const val MAX_FADE_MS = 12_000L
-    private const val BEATS_PER_BAR = 4
     const val TARGET_LUFS = -14.0f
     private const val MAX_LUFS_ATTENUATION_DB = -6.0f
     private const val LUFS_DEADBAND_DB = -0.3f
+
+    private const val MIN_VALID_OUTRO_RATIO = 0.88f
+    private const val MAX_VALID_OUTRO_RATIO = 0.985f
+    private const val MAX_OUTRO_LEAD_MS = 10_000L
+    private const val MAX_FADE_MS = 5_500L
+    private const val MAX_TRACK_FADE_FRACTION = 0.20f
+    private const val BEATS_PER_BAR = 4
 
     fun plan(
         outgoing: TrackAudioProfile?,
@@ -54,17 +57,25 @@ object CueTransitionPlanner {
             preset
         }
 
-        val maxFadeMs = (trackDurationMs - guardWindowMs).coerceAtLeast(minFadeMs)
-        val rawFadeMs = targetFadeDurationMs(resolvedPreset, outgoing, baseSettings.durationMs.toLong())
-        val fadeMs = rawFadeMs.coerceIn(minFadeMs, minOf(MAX_FADE_MS, maxFadeMs))
+        val maxFadeByDuration = (trackDurationMs - guardWindowMs).coerceAtLeast(minFadeMs)
+        val maxFadeByFraction = (trackDurationMs * MAX_TRACK_FADE_FRACTION)
+            .roundToLong()
+            .coerceAtLeast(minFadeMs)
+        val maxFadeMs = minOf(MAX_FADE_MS, maxFadeByDuration, maxFadeByFraction)
+
+        val rawFadeMs = targetFadeDurationMs(resolvedPreset, outgoing)
+        val fadeMs = rawFadeMs.coerceIn(minFadeMs, maxFadeMs)
 
         val (curveIn, curveOut) = when (resolvedPreset) {
             TransitionPreset.BLEND -> Curve.S_CURVE to Curve.S_CURVE
-            TransitionPreset.RISE -> Curve.EXP to Curve.S_CURVE
-            TransitionPreset.FADE -> Curve.S_CURVE to Curve.LOG
-            TransitionPreset.SLAM -> Curve.LINEAR to Curve.LINEAR
+            TransitionPreset.RISE -> Curve.S_CURVE to Curve.S_CURVE
+            TransitionPreset.FADE -> Curve.S_CURVE to Curve.S_CURVE
+            TransitionPreset.SLAM -> Curve.LOG to Curve.EXP
             TransitionPreset.AUTO -> Curve.S_CURVE to Curve.S_CURVE
         }
+
+        val useEqualPower = resolvedPreset == TransitionPreset.BLEND ||
+            resolvedPreset == TransitionPreset.RISE
 
         val defaultTransitionPoint = (trackDurationMs - fadeMs).coerceAtLeast(0L)
         val transitionPointMs = resolveTransitionPointMs(
@@ -75,15 +86,13 @@ object CueTransitionPlanner {
             fallbackPointMs = defaultTransitionPoint
         )
 
-        val incomingStartMs = resolveIncomingStartMs(
-            incoming = incoming,
-            fadeMs = fadeMs,
-            preset = resolvedPreset
-        )
+        // AndroidPcmDecoder decodes a mid-track slice for tracks > 25s, so cached introEndMs
+        // cannot be trusted to trim song openings. Always preserve incoming track intros from 0ms.
+        val incomingStartMs = 0L
 
         val useBassSwap = bassSwapEnabled &&
             (resolvedPreset == TransitionPreset.BLEND || resolvedPreset == TransitionPreset.RISE) &&
-            fadeMs >= 2_500L
+            fadeMs >= 2_000L
 
         val incomingGainScale = if (lufsMatchEnabled) {
             computeTargetGainScale(incoming?.lufs)
@@ -102,6 +111,7 @@ object CueTransitionPlanner {
             incomingStartPositionMs = incomingStartMs,
             resolvedPreset = resolvedPreset,
             useBassSwap = useBassSwap,
+            useEqualPower = useEqualPower,
             incomingGainScale = incomingGainScale
         )
     }
@@ -114,18 +124,18 @@ object CueTransitionPlanner {
         val inEnergy = incoming?.energy?.takeIf { it.isFinite() } ?: 0.5f
         val maxEnergy = maxOf(outEnergy, inEnergy)
 
-        if (maxEnergy < 0.36f) {
+        if (maxEnergy < 0.38f) {
             return TransitionPreset.FADE
-        }
-
-        if (inEnergy - outEnergy >= 0.22f) {
-            return TransitionPreset.RISE
         }
 
         val bpmDist = foldedBpmDistance(outgoing?.bpm, incoming?.bpm)
         val keyCost = CamelotWheel.normalizedKeyCost(outgoing?.camelotKey, incoming?.camelotKey)
 
-        if (bpmDist != null && bpmDist <= 0.06f && keyCost <= 0.40f) {
+        if (inEnergy - outEnergy >= 0.22f && (bpmDist == null || bpmDist <= 0.14f)) {
+            return TransitionPreset.RISE
+        }
+
+        if (bpmDist != null && bpmDist <= 0.08f && keyCost <= 0.45f) {
             return TransitionPreset.BLEND
         }
 
@@ -133,28 +143,27 @@ object CueTransitionPlanner {
             return TransitionPreset.SLAM
         }
 
-        return TransitionPreset.BLEND
+        return TransitionPreset.FADE
     }
 
     private fun targetFadeDurationMs(
         preset: TransitionPreset,
-        outgoing: TrackAudioProfile?,
-        baseDurationMs: Long
+        outgoing: TrackAudioProfile?
     ): Long {
-        val targetMs = when (preset) {
-            TransitionPreset.BLEND -> maxOf(baseDurationMs, 6_000L).coerceAtMost(9_500L)
-            TransitionPreset.RISE -> 4_000L
-            TransitionPreset.FADE -> maxOf(baseDurationMs, 4_500L).coerceAtMost(6_500L)
-            TransitionPreset.SLAM -> 1_200L
-            TransitionPreset.AUTO -> baseDurationMs
+        val (baseMs, minMs, maxMs, maxBars) = when (preset) {
+            TransitionPreset.BLEND -> Quad(4_200L, 3_200L, 5_500L, 3)
+            TransitionPreset.RISE -> Quad(3_200L, 2_400L, 4_000L, 2)
+            TransitionPreset.FADE -> Quad(3_400L, 2_800L, 4_200L, 0)
+            TransitionPreset.SLAM -> Quad(1_000L, 800L, 1_200L, 0)
+            TransitionPreset.AUTO -> Quad(3_400L, 2_800L, 4_200L, 0)
         }
 
-        val bpm = outgoing?.bpm?.takeIf { it.isFinite() && it in 60f..200f } ?: return targetMs
-        if (preset == TransitionPreset.SLAM) return targetMs
+        if (maxBars <= 0) return baseMs
+        val bpm = outgoing?.bpm?.takeIf { it.isFinite() && it in 60f..200f } ?: return baseMs
 
         val barMs = BEATS_PER_BAR * 60_000.0 / bpm
-        val bars = (targetMs / barMs).roundToInt().coerceIn(1, 4)
-        return (bars * barMs).roundToLong()
+        val bars = (baseMs / barMs).roundToInt().coerceIn(1, maxBars)
+        return (bars * barMs).roundToLong().coerceIn(minMs, maxMs)
     }
 
     private fun resolveTransitionPointMs(
@@ -167,31 +176,21 @@ object CueTransitionPlanner {
         val outroStart = outgoing?.outroStartMs ?: return fallbackPointMs
         if (outroStart <= 0L || outroStart >= trackDurationMs) return fallbackPointMs
 
-        val minAllowed = (trackDurationMs * MIN_VALID_CUE_RATIO).roundToLong()
+        // Reject legacy mid-slice 2/3-clamped outro values and any suspiciously early cues
+        // so songs never cut off tens of seconds before their real ending.
+        val minAllowed = maxOf(
+            (trackDurationMs * MIN_VALID_OUTRO_RATIO).roundToLong(),
+            trackDurationMs - MAX_OUTRO_LEAD_MS
+        )
         val maxAllowed = minOf(
             (trackDurationMs * MAX_VALID_OUTRO_RATIO).roundToLong(),
             trackDurationMs - fadeMs - guardWindowMs
         ).coerceAtLeast(0L)
 
-        if (outroStart < minAllowed || maxAllowed <= 0L) return fallbackPointMs
-        return outroStart.coerceIn(minAllowed, maxOf(minAllowed, maxAllowed))
+        if (outroStart < minAllowed || maxAllowed < minAllowed) return fallbackPointMs
+        return outroStart.coerceIn(minAllowed, maxAllowed)
             .coerceAtMost(trackDurationMs - fadeMs)
             .coerceAtLeast(0L)
-    }
-
-    private fun resolveIncomingStartMs(
-        incoming: TrackAudioProfile?,
-        fadeMs: Long,
-        preset: TransitionPreset
-    ): Long {
-        if (preset == TransitionPreset.FADE) return 0L
-        val introEnd = incoming?.introEndMs ?: return 0L
-        val duration = incoming.durationMs
-        if (introEnd <= 0L || (duration > 0L && introEnd >= duration / 2L)) return 0L
-
-        val leadIn = introEnd - fadeMs
-        if (leadIn < 1_500L) return 0L
-        return leadIn.coerceIn(0L, MAX_INCOMING_LEAD_TRIM_MS)
     }
 
     fun computeTargetGainScale(trackLufs: Float?): Float? {
@@ -211,4 +210,11 @@ object CueTransitionPlanner {
         val folded = (ratio / 2.0.pow(octaves)).toFloat()
         return abs(folded - 1f)
     }
+
+    private data class Quad(
+        val baseMs: Long,
+        val minMs: Long,
+        val maxMs: Long,
+        val maxBars: Int
+    )
 }

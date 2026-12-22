@@ -450,6 +450,7 @@ class TransitionController @Inject constructor(
                     ?: (duration - effectiveDuration)
                 val incomingStartPositionMs = cuePlan?.incomingStartPositionMs ?: 0L
                 val useBassSwap = cuePlan?.useBassSwap ?: false
+                val useEqualPower = cuePlan?.useEqualPower ?: false
                 val preparePoint = (transitionPoint - PREPARE_NEXT_LEAD_TIME_MS).coerceAtLeast(0L)
 
                 Timber.tag("TransitionDebug").d(
@@ -463,7 +464,7 @@ class TransitionController @Inject constructor(
 
                 if (transitionPoint <= player.currentPosition) {
                     val remaining = (duration - player.currentPosition).coerceAtLeast(0L)
-                    if (remaining > 0L) {
+                    if (remaining >= minFade) {
                         Timber.tag("TransitionDebug").d("Preparing next track for immediate overlap: %s", nextMediaItem.mediaId)
                         engine.prepareNext(transitionTarget, incomingStartPositionMs)
                         engine.setAuxiliaryLufsGainScale(incomingLufsScale)
@@ -472,7 +473,8 @@ class TransitionController @Inject constructor(
                         engine.setAuxiliaryLufsGainScale(incomingLufsScale)
                         engine.performTransition(
                             effectiveSettings.copy(durationMs = adjustedDuration.toInt()),
-                            bassSwap = useBassSwap
+                            bassSwap = useBassSwap,
+                            equalPower = useEqualPower
                         )
                     } else {
                         Timber.tag("TransitionDebug").w("Too close to end (%d ms left). Skipping to avoid glitch.", remaining)
@@ -532,13 +534,14 @@ class TransitionController @Inject constructor(
                         engine.setAuxiliaryLufsGainScale(incomingLufsScale)
                     }
                     val remaining = (duration - player.currentPosition).coerceAtLeast(0L)
-                    if (remaining > 0L) {
+                    if (remaining >= minFade) {
                         val adjustedDuration = remaining.coerceAtMost(effectiveDuration)
                         Timber.tag("TransitionDebug").d("FIRING TRANSITION NOW!")
                         engine.setAuxiliaryLufsGainScale(incomingLufsScale)
                         engine.performTransition(
                             effectiveSettings.copy(durationMs = adjustedDuration.toInt()),
-                            bassSwap = useBassSwap
+                            bassSwap = useBassSwap,
+                            equalPower = useEqualPower
                         )
                     } else {
                         Timber.tag("TransitionDebug").w("Too close to end (%d ms left). Skipping to avoid glitch.", remaining)

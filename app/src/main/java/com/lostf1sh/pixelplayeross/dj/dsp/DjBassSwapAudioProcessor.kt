@@ -8,13 +8,16 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 /**
- * Real-time DJ bass-swap high-pass + click-free LUFS attenuation AudioProcessor.
+ * Real-time DJ bass-swap 2nd-order Butterworth high-pass (180 Hz, 12 dB/oct) +
+ * click-free LUFS attenuation AudioProcessor.
  *
- * When [highPassMix] is 0f and [targetGainScale] is 1f (and settled), audio passes
- * through bit-identically with zero DSP math.
+ * Both [highPassMix] and [targetGainScale] slew smoothly per audio frame over 20 ms.
+ * When both are idle and settled, audio passes through bit-identically with zero DSP math.
  */
 @androidx.annotation.OptIn(UnstableApi::class)
 class DjBassSwapAudioProcessor : AudioProcessor {
@@ -25,19 +28,37 @@ class DjBassSwapAudioProcessor : AudioProcessor {
     @Volatile
     var targetGainScale: Float = 1f
 
+    @Volatile
+    private var snapHighPassMix: Boolean = false
+
     private var inputFormat: AudioFormat = AudioFormat.NOT_SET
     private var outputFormat: AudioFormat = AudioFormat.NOT_SET
     private var reusableBuffer: ByteBuffer = AudioProcessor.EMPTY_BUFFER
     private var outputBuffer: ByteBuffer = AudioProcessor.EMPTY_BUFFER
     private var inputEnded = false
 
-    private var alpha: Float = 0.96f
-    private var prevIn = FloatArray(0)
-    private var prevOut = FloatArray(0)
+    // 2nd-order Butterworth high-pass biquad coefficients (Direct Form II Transposed)
+    private var b0: Double = 1.0
+    private var b1: Double = 0.0
+    private var b2: Double = 0.0
+    private var a1: Double = 0.0
+    private var a2: Double = 0.0
+    private var z1 = DoubleArray(0)
+    private var z2 = DoubleArray(0)
     private var filterStateDirty: Boolean = false
 
+    private var currentHighPassMix: Float = 0f
     private var currentGainScale: Float = 1f
-    private var gainSlewPerFrame: Float = 0.001f
+    private var slewPerFrame: Float = 0.001f
+
+    /**
+     * Primes [highPassMix] immediately without ramping (use while player is silent/paused
+     * right before starting an incoming crossfade deck so zero stray bass leaks on frame 0).
+     */
+    fun setHighPassMixImmediate(mix: Float) {
+        highPassMix = sanitizedMix(mix)
+        snapHighPassMix = true
+    }
 
     override fun configure(inputAudioFormat: AudioFormat): AudioFormat {
         val supported = (inputAudioFormat.encoding == C.ENCODING_PCM_16BIT ||
@@ -53,15 +74,28 @@ class DjBassSwapAudioProcessor : AudioProcessor {
 
         inputFormat = inputAudioFormat
         outputFormat = inputAudioFormat
-        val rc = 1.0 / (2.0 * PI * CUTOFF_HZ)
-        val dt = 1.0 / inputAudioFormat.sampleRate.toDouble()
-        alpha = (rc / (rc + dt)).toFloat().coerceIn(0.5f, 0.999f)
-        gainSlewPerFrame = (1.0 / (inputAudioFormat.sampleRate * GAIN_RAMP_SECONDS))
+
+        val sr = inputAudioFormat.sampleRate.toDouble()
+        val cutoff = CUTOFF_HZ.coerceIn(20.0, sr * 0.45)
+        val w0 = 2.0 * PI * cutoff / sr
+        val cosW0 = cos(w0)
+        val sinW0 = sin(w0)
+        val alpha = sinW0 / (2.0 * BUTTERWORTH_Q)
+        val a0 = 1.0 + alpha
+        b0 = ((1.0 + cosW0) * 0.5) / a0
+        b1 = (-(1.0 + cosW0)) / a0
+        b2 = ((1.0 + cosW0) * 0.5) / a0
+        a1 = (-2.0 * cosW0) / a0
+        a2 = (1.0 - alpha) / a0
+
+        slewPerFrame = (1.0 / (sr * RAMP_SECONDS))
             .toFloat()
             .coerceIn(0.0001f, 0.05f)
-        prevIn = FloatArray(inputAudioFormat.channelCount)
-        prevOut = FloatArray(inputAudioFormat.channelCount)
+        z1 = DoubleArray(inputAudioFormat.channelCount)
+        z2 = DoubleArray(inputAudioFormat.channelCount)
         filterStateDirty = false
+        currentHighPassMix = sanitizedMix(highPassMix)
+        snapHighPassMix = false
         currentGainScale = sanitizedGain(targetGainScale)
         return outputFormat
     }
@@ -72,15 +106,23 @@ class DjBassSwapAudioProcessor : AudioProcessor {
         val remaining = inputBuffer.remaining()
         if (remaining <= 0) return
 
-        val mix = highPassMix.coerceIn(0f, 1f)
+        val targetMix = sanitizedMix(highPassMix)
+        if (snapHighPassMix) {
+            currentHighPassMix = targetMix
+            snapHighPassMix = false
+        }
         val targetGain = sanitizedGain(targetGainScale)
         val channels = inputFormat.channelCount
 
-        val hpBypassed = mix <= PASSTHROUGH_EPSILON
-        if (hpBypassed && filterStateDirty) {
-            prevIn.fill(0f)
-            prevOut.fill(0f)
-            filterStateDirty = false
+        val hpBypassed = targetMix <= PASSTHROUGH_EPSILON &&
+            currentHighPassMix <= PASSTHROUGH_EPSILON
+        if (hpBypassed) {
+            currentHighPassMix = 0f
+            if (filterStateDirty) {
+                z1.fill(0.0)
+                z2.fill(0.0)
+                filterStateDirty = false
+            }
         }
 
         val gainBypassed = abs(targetGain - 1f) <= GAIN_EPSILON &&
@@ -106,29 +148,34 @@ class DjBassSwapAudioProcessor : AudioProcessor {
             filterStateDirty = true
         }
 
-        val a = alpha
-        val dry = 1f - mix
-        val slew = gainSlewPerFrame
+        val cb0 = b0
+        val cb1 = b1
+        val cb2 = b2
+        val ca1 = a1
+        val ca2 = a2
+        val slew = slewPerFrame
 
         when (inputFormat.encoding) {
             C.ENCODING_PCM_16BIT -> {
                 val frameBytes = channels * 2
                 val frames = remaining / frameBytes
                 for (f in 0 until frames) {
-                    val gain = stepGain(targetGain, slew)
+                    val gain = stepGain(targetGain, slew).toDouble()
+                    val mix = if (hpBypassed) 0.0 else stepMix(targetMix, slew).toDouble()
+                    val dry = 1.0 - mix
                     for (ch in 0 until channels) {
-                        val x = inputBuffer.short.toFloat()
+                        val x = inputBuffer.short.toDouble()
                         val processed = if (hpBypassed) {
                             x * gain
                         } else {
-                            val hp = a * (prevOut[ch] + x - prevIn[ch])
-                            prevIn[ch] = x
-                            prevOut[ch] = hp
+                            val hp = cb0 * x + z1[ch]
+                            z1[ch] = cb1 * x - ca1 * hp + z2[ch]
+                            z2[ch] = cb2 * x - ca2 * hp
                             (dry * x + mix * hp) * gain
                         }
                         val clamped = processed.coerceIn(
-                            Short.MIN_VALUE.toFloat(),
-                            Short.MAX_VALUE.toFloat()
+                            Short.MIN_VALUE.toDouble(),
+                            Short.MAX_VALUE.toDouble()
                         )
                         reusableBuffer.putShort(clamped.roundToInt().toShort())
                     }
@@ -141,18 +188,20 @@ class DjBassSwapAudioProcessor : AudioProcessor {
                 val frameBytes = channels * 4
                 val frames = remaining / frameBytes
                 for (f in 0 until frames) {
-                    val gain = stepGain(targetGain, slew)
+                    val gain = stepGain(targetGain, slew).toDouble()
+                    val mix = if (hpBypassed) 0.0 else stepMix(targetMix, slew).toDouble()
+                    val dry = 1.0 - mix
                     for (ch in 0 until channels) {
-                        val x = inputBuffer.float
+                        val x = inputBuffer.float.toDouble()
                         val processed = if (hpBypassed) {
                             x * gain
                         } else {
-                            val hp = a * (prevOut[ch] + x - prevIn[ch])
-                            prevIn[ch] = x
-                            prevOut[ch] = hp
+                            val hp = cb0 * x + z1[ch]
+                            z1[ch] = cb1 * x - ca1 * hp + z2[ch]
+                            z2[ch] = cb2 * x - ca2 * hp
                             (dry * x + mix * hp) * gain
                         }
-                        reusableBuffer.putFloat(processed.coerceIn(-1f, 1f))
+                        reusableBuffer.putFloat(processed.coerceIn(-1.0, 1.0).toFloat())
                     }
                 }
                 if (inputBuffer.hasRemaining()) {
@@ -180,8 +229,23 @@ class DjBassSwapAudioProcessor : AudioProcessor {
         return currentGainScale
     }
 
+    private fun stepMix(targetMix: Float, slew: Float): Float {
+        val diff = targetMix - currentHighPassMix
+        currentHighPassMix = if (abs(diff) <= slew) {
+            targetMix
+        } else if (diff > 0f) {
+            currentHighPassMix + slew
+        } else {
+            currentHighPassMix - slew
+        }
+        return currentHighPassMix
+    }
+
     private fun sanitizedGain(raw: Float): Float =
         if (raw.isFinite()) raw.coerceIn(MIN_GAIN_SCALE, 1f) else 1f
+
+    private fun sanitizedMix(raw: Float): Float =
+        if (raw.isFinite()) raw.coerceIn(0f, 1f) else 0f
 
     override fun queueEndOfStream() {
         inputEnded = true
@@ -198,14 +262,18 @@ class DjBassSwapAudioProcessor : AudioProcessor {
     override fun flush() {
         outputBuffer = AudioProcessor.EMPTY_BUFFER
         inputEnded = false
-        prevIn.fill(0f)
-        prevOut.fill(0f)
+        z1.fill(0.0)
+        z2.fill(0.0)
         filterStateDirty = false
+        currentHighPassMix = sanitizedMix(highPassMix)
+        snapHighPassMix = false
         currentGainScale = sanitizedGain(targetGainScale)
     }
 
     override fun reset() {
         highPassMix = 0f
+        currentHighPassMix = 0f
+        snapHighPassMix = false
         targetGainScale = 1f
         currentGainScale = 1f
         flush()
@@ -215,10 +283,11 @@ class DjBassSwapAudioProcessor : AudioProcessor {
     }
 
     companion object {
-        const val CUTOFF_HZ = 220.0
+        const val CUTOFF_HZ = 180.0
+        const val BUTTERWORTH_Q = 0.7071067811865476
         const val PASSTHROUGH_EPSILON = 0.002f
         const val GAIN_EPSILON = 0.002f
         const val MIN_GAIN_SCALE = 0.50f
-        const val GAIN_RAMP_SECONDS = 0.020
+        const val RAMP_SECONDS = 0.020
     }
 }

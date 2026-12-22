@@ -2343,7 +2343,7 @@ class DualPlayerEngine @Inject constructor(
         playerB?.let { bassSwapProcessors[it]?.targetGainScale = clamped }
     }
 
-    fun performTransition(settings: TransitionSettings, bassSwap: Boolean = false) {
+    fun performTransition(settings: TransitionSettings, bassSwap: Boolean = false, equalPower: Boolean = false) {
         transitionJob?.cancel()
         if (volumeBeforeTransition == null) {
             volumeBeforeTransition = playerA.volume.takeIf { it.isFinite() && it > 0f } ?: 1f
@@ -2353,7 +2353,7 @@ class DualPlayerEngine @Inject constructor(
         auxiliaryPlayerPresented = false
         transitionJob = scope.launch {
             try {
-                performOverlapTransition(settings, bassSwap)
+                performOverlapTransition(settings, bassSwap, equalPower)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -2376,7 +2376,7 @@ class DualPlayerEngine @Inject constructor(
         }
     }
 
-    private suspend fun performOverlapTransition(settings: TransitionSettings, bassSwap: Boolean = false) {
+    private suspend fun performOverlapTransition(settings: TransitionSettings, bassSwap: Boolean = false, equalPower: Boolean = false) {
         val auxiliaryPlayer = playerB
         if (auxiliaryPlayer == null || auxiliaryPlayer.mediaItemCount == 0) {
             restoreVolumeBeforeTransition()
@@ -2398,6 +2398,11 @@ class DualPlayerEngine @Inject constructor(
         val outgoingPlayer = playerA
         val incomingPlayer = auxiliaryPlayer
 
+        val outgoingBassSwap = if (bassSwap) bassSwapProcessors[outgoingPlayer] else null
+        val incomingBassSwap = if (bassSwap) bassSwapProcessors[incomingPlayer] else null
+        outgoingBassSwap?.highPassMix = 0f
+        incomingBassSwap?.setHighPassMixImmediate(if (bassSwap) 0.95f else 0f)
+
         if (!playerA.isPlaying && playerA.playbackState == Player.STATE_READY) playerA.play()
         auxiliaryPlayer.playWhenReady = true
         auxiliaryPlayer.play()
@@ -2410,24 +2415,46 @@ class DualPlayerEngine @Inject constructor(
         onTransitionDisplayPlayerListeners.forEach { it(incomingPlayer) }
 
         val duration = settings.durationMs.toLong().coerceAtLeast(500L)
-        val stepMs = 32L
+        val stepMs = 16L
         val startedAtMs = SystemClock.elapsedRealtime()
 
-        val outgoingBassSwap = if (bassSwap) bassSwapProcessors[outgoingPlayer] else null
-        val incomingBassSwap = if (bassSwap) bassSwapProcessors[incomingPlayer] else null
-        incomingBassSwap?.highPassMix = if (bassSwap) 0.85f else 0f
         while (true) {
             val elapsed = (SystemClock.elapsedRealtime() - startedAtMs).coerceAtMost(duration)
             val progress = (elapsed.toFloat() / duration).coerceIn(0f, 1f)
-            val volIn = envelope(progress, settings.curveIn)
-            val volOut = 1f - envelope(progress, settings.curveOut)
+            val volIn: Float
+            val volOut: Float
+            if (equalPower) {
+                val angle = progress * (Math.PI * 0.5)
+                volIn = kotlin.math.sin(angle).toFloat()
+                volOut = kotlin.math.cos(angle).toFloat()
+            } else {
+                volIn = envelope(progress, settings.curveIn)
+                volOut = 1f - envelope(progress, settings.curveOut)
+            }
             val incomingTarget = incomingTrackReplayGainVolume ?: 1f
             incomingPlayer.volume = (volIn * incomingTarget).coerceIn(0f, 1f)
             outgoingPlayer.volume = (volOut * outgoingStartVolume).coerceIn(0f, 1f)
 
             if (bassSwap) {
-                val outHp = ((progress / 0.60f).coerceIn(0f, 1f)) * 0.85f
-                val inHp = (1f - progress).coerceIn(0f, 1f) * 0.85f
+                val maxHp = 0.95f
+                val outHp: Float
+                val inHp: Float
+                when {
+                    progress <= 0.42f -> {
+                        outHp = 0f
+                        inHp = maxHp
+                    }
+                    progress >= 0.58f -> {
+                        outHp = maxHp
+                        inHp = 0f
+                    }
+                    else -> {
+                        val t = ((progress - 0.42f) / 0.16f).coerceIn(0f, 1f)
+                        val swapAngle = t * (Math.PI * 0.5)
+                        outHp = (1f - kotlin.math.cos(swapAngle).toFloat()) * maxHp
+                        inHp = (1f - kotlin.math.sin(swapAngle).toFloat()) * maxHp
+                    }
+                }
                 outgoingBassSwap?.highPassMix = outHp
                 incomingBassSwap?.highPassMix = inHp
             }
