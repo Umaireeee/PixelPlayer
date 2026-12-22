@@ -1,5 +1,8 @@
 package com.lostf1sh.pixelplayeross.dj.domain
 
+/** Bumped whenever the PCM analyzer gains new cached features that require a refresh. */
+const val DJ_ANALYSIS_VERSION = 2
+
 enum class CamelotMode { A, B }
 
 data class CamelotKey(val number: Int, val mode: CamelotMode) {
@@ -49,7 +52,10 @@ data class TrackAudioProfile(
     val waveformPeaks: List<Float> = emptyList(),
     val artist: String = "",
     val title: String = "",
-    val filePath: String = ""
+    val filePath: String = "",
+    val brightness: Float = 0f,
+    val punch: Float = 0f,
+    val analysisVersion: Int = DJ_ANALYSIS_VERSION
 )
 
 data class SmartReorderConfig(

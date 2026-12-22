@@ -223,7 +223,8 @@ class TrackAnalysisWorker(
             val uriOrPath = song.resolvableUriOrPath()
             val existing = existingBySongId[song.id]
             val fresh = existing != null &&
-                existing.fileHash == repository.computeFileHash(song.duration, uriOrPath)
+                existing.fileHash == repository.computeFileHash(song.duration, uriOrPath) &&
+                !existing.needsVibeReanalysis
             if (fresh) null else PendingTrack(song, existing)
         }
     }

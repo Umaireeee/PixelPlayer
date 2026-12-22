@@ -1,0 +1,250 @@
+package com.lostf1sh.pixelplayeross.dj
+
+import com.lostf1sh.pixelplayeross.dj.domain.CamelotKey
+import com.lostf1sh.pixelplayeross.dj.domain.CamelotMode
+import com.lostf1sh.pixelplayeross.dj.domain.TrackVibeCandidate
+import com.lostf1sh.pixelplayeross.dj.domain.VibePreset
+import com.lostf1sh.pixelplayeross.dj.domain.VibeQueueEngine
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+
+class VibeQueueEngineTest {
+
+    private val key8A = CamelotKey(8, CamelotMode.A)
+
+    private fun track(
+        id: String,
+        artist: String = "Artist $id",
+        bpm: Float = 100f,
+        energy: Float = 0.5f,
+        brightness: Float = 0.5f,
+        punch: Float = 0.5f,
+        key: CamelotKey? = key8A,
+        analysisVersion: Int = 2
+    ): TrackVibeCandidate = TrackVibeCandidate(
+        songId = id,
+        artist = artist,
+        title = id,
+        bpm = bpm,
+        camelotKey = key,
+        energy = energy,
+        brightness = brightness,
+        punch = punch,
+        analysisVersion = analysisVersion
+    )
+
+    private fun normalizedArtist(value: String): String =
+        value.trim().lowercase().replace(Regex("\\s+"), " ")
+
+    @Test
+    fun `low energy warm seed never pulls peak tracks ahead of matching chill tracks`() {
+        val seed = track(
+            id = "seed",
+            artist = "Seed Artist",
+            bpm = 82f,
+            energy = 0.20f,
+            brightness = 0.20f,
+            punch = 0.22f
+        )
+        val chill1 = track(
+            id = "chill1",
+            bpm = 84f,
+            energy = 0.22f,
+            brightness = 0.24f,
+            punch = 0.25f,
+            key = CamelotKey(8, CamelotMode.B)
+        )
+        val chill2 = track(
+            id = "chill2",
+            bpm = 80f,
+            energy = 0.18f,
+            brightness = 0.22f,
+            punch = 0.20f,
+            key = CamelotKey(9, CamelotMode.A)
+        )
+        val chill3 = track(
+            id = "chill3",
+            bpm = 86f,
+            energy = 0.26f,
+            brightness = 0.26f,
+            punch = 0.28f,
+            key = CamelotKey(7, CamelotMode.A)
+        )
+        val peak = track(
+            id = "peak",
+            bpm = 132f,
+            energy = 0.92f,
+            brightness = 0.86f,
+            punch = 0.90f
+        )
+
+        val queue = VibeQueueEngine.buildSeedQueue(
+            seed = seed,
+            pool = listOf(peak, chill2, chill1, chill3),
+            maxTracks = 10
+        )
+
+        assertEquals("seed", queue.first())
+        assertEquals(setOf("seed", "chill1", "chill2", "chill3", "peak"), queue.toSet())
+        val peakIndex = queue.indexOf("peak")
+        listOf("chill1", "chill2", "chill3").forEach { id ->
+            val index = queue.indexOf(id)
+            assertTrue(
+                index in 0 until peakIndex,
+                "Expected $id before peak, queue=$queue"
+            )
+        }
+    }
+
+    @Test
+    fun `artist cooldown separates repeated normalized artists when alternatives exist`() {
+        val seed = track(
+            id = "seed",
+            artist = "Seed Artist",
+            bpm = 100f,
+            energy = 0.50f,
+            brightness = 0.50f,
+            punch = 0.50f
+        )
+        val same1 = track(
+            id = "same1",
+            artist = "Same Artist",
+            bpm = 101f,
+            energy = 0.52f,
+            brightness = 0.50f,
+            punch = 0.50f
+        )
+        val same2 = track(
+            id = "same2",
+            artist = "  same   ARTIST ",
+            bpm = 102f,
+            energy = 0.53f,
+            brightness = 0.50f,
+            punch = 0.50f
+        )
+        val other1 = track(
+            id = "other1",
+            artist = "Other B",
+            bpm = 112f,
+            energy = 0.58f,
+            brightness = 0.54f,
+            punch = 0.55f
+        )
+        val other2 = track(
+            id = "other2",
+            artist = "Other C",
+            bpm = 95f,
+            energy = 0.45f,
+            brightness = 0.45f,
+            punch = 0.42f
+        )
+        val other3 = track(
+            id = "other3",
+            artist = "Other D",
+            bpm = 107f,
+            energy = 0.56f,
+            brightness = 0.52f,
+            punch = 0.52f
+        )
+
+        val queue = VibeQueueEngine.buildSeedQueue(
+            seed = seed,
+            pool = listOf(same1, same2, other1, other2, other3),
+            maxTracks = 10
+        )
+        assertEquals(6, queue.size)
+
+        val byId = mapOf(
+            "seed" to "Seed Artist",
+            "same1" to "Same Artist",
+            "same2" to "  same   ARTIST ",
+            "other1" to "Other B",
+            "other2" to "Other C",
+            "other3" to "Other D"
+        )
+        val artists = queue.map { normalizedArtist(byId.getValue(it)) }
+        for (i in artists.indices) {
+            val limit = minOf(artists.lastIndex, i + 3)
+            for (j in i + 1..limit) {
+                assertTrue(
+                    artists[i] != artists[j],
+                    "Artist repeated inside 3-track cooldown at $i/$j, queue=$queue artists=$artists"
+                )
+            }
+        }
+    }
+
+    @Test
+    fun `all four presets rank matching synthetic tracks above mismatched ones`() {
+        val pool = listOf(
+            track("late1", bpm = 78f, energy = 0.18f, brightness = 0.20f, punch = 0.20f),
+            track("late2", bpm = 84f, energy = 0.24f, brightness = 0.26f, punch = 0.24f),
+            track("focus1", bpm = 98f, energy = 0.38f, brightness = 0.40f, punch = 0.14f),
+            track("focus2", bpm = 104f, energy = 0.44f, brightness = 0.44f, punch = 0.20f),
+            track("groove1", bpm = 102f, energy = 0.60f, brightness = 0.54f, punch = 0.60f),
+            track("groove2", bpm = 110f, energy = 0.66f, brightness = 0.58f, punch = 0.66f),
+            track("peak1", bpm = 128f, energy = 0.88f, brightness = 0.82f, punch = 0.88f),
+            track("peak2", bpm = 138f, energy = 0.92f, brightness = 0.86f, punch = 0.92f)
+        )
+
+        val expectedByPreset = mapOf(
+            VibePreset.LATE_NIGHT to setOf("late1", "late2"),
+            VibePreset.FOCUS to setOf("focus1", "focus2"),
+            VibePreset.GROOVE to setOf("groove1", "groove2"),
+            VibePreset.PEAK to setOf("peak1", "peak2")
+        )
+
+        expectedByPreset.forEach { (preset, matchingIds) ->
+            val queue = VibeQueueEngine.buildPresetQueue(preset, pool, maxTracks = pool.size)
+            assertEquals(pool.map { it.songId }.toSet(), queue.toSet(), "Preset $preset dropped tracks")
+            val lastMatchingIndex = queue.indexOfLast { it in matchingIds }
+            val firstMismatchedIndex = queue.indexOfFirst { it !in matchingIds }
+            assertTrue(
+                lastMatchingIndex in 0 until firstMismatchedIndex,
+                "Preset $preset did not rank matching tracks first, queue=$queue"
+            )
+        }
+    }
+
+    @Test
+    fun `empty single unanalyzed and blank artist pools never throw`() {
+        val seed = track(
+            id = "seed",
+            artist = "",
+            bpm = 0f,
+            energy = 0f,
+            brightness = -1f,
+            punch = -1f,
+            analysisVersion = 1
+        )
+
+        assertTrue(VibeQueueEngine.buildPresetQueue(VibePreset.LATE_NIGHT, emptyList()).isEmpty())
+        assertEquals(listOf("seed"), VibeQueueEngine.buildSeedQueue(seed, emptyList()))
+        assertEquals(listOf("seed"), VibeQueueEngine.buildSeedQueue(seed, listOf(seed)))
+        assertTrue(VibeQueueEngine.buildSeedQueue(seed, emptyList(), maxTracks = 0).isEmpty())
+        assertTrue(VibeQueueEngine.buildPresetQueue(VibePreset.PEAK, emptyList(), maxTracks = 0).isEmpty())
+
+        val single = track("single", artist = "   ", bpm = 120f, energy = 0.7f, brightness = 0.6f, punch = 0.7f)
+        assertEquals(listOf("single"), VibeQueueEngine.buildPresetQueue(VibePreset.GROOVE, listOf(single)))
+
+        val unanalyzed = listOf(
+            track("legacy1", artist = "", bpm = 0f, energy = 0f, brightness = -1f, punch = -1f, analysisVersion = 1),
+            track("legacy2", artist = "  ", bpm = Float.NaN, energy = Float.NaN, brightness = -1f, punch = -1f, analysisVersion = 1)
+        )
+        val seedFallback = VibeQueueEngine.buildSeedQueue(seed, unanalyzed, maxTracks = 10)
+        assertEquals("seed", seedFallback.first())
+        assertTrue(seedFallback.size in 1..3)
+        assertTrue(seedFallback.all { it in setOf("seed", "legacy1", "legacy2") })
+
+        val presetFallback = VibeQueueEngine.buildPresetQueue(VibePreset.FOCUS, unanalyzed, maxTracks = 10)
+        assertEquals(listOf("legacy1", "legacy2"), presetFallback)
+
+        val blankArtists = listOf(
+            track("blank1", artist = "", bpm = 110f, energy = 0.6f, brightness = 0.55f, punch = 0.6f),
+            track("blank2", artist = "   ", bpm = 112f, energy = 0.62f, brightness = 0.56f, punch = 0.62f)
+        )
+        val blankQueue = VibeQueueEngine.buildPresetQueue(VibePreset.GROOVE, blankArtists, maxTracks = 10)
+        assertEquals(setOf("blank1", "blank2"), blankQueue.toSet())
+    }
+}

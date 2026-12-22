@@ -2,6 +2,7 @@ package com.lostf1sh.pixelplayeross.dj.dsp
 
 import com.lostf1sh.pixelplayeross.dj.domain.CamelotKey
 import com.lostf1sh.pixelplayeross.dj.domain.CamelotMode
+import com.lostf1sh.pixelplayeross.dj.domain.DJ_ANALYSIS_VERSION
 import javax.inject.Inject
 import kotlin.math.PI
 import kotlin.math.abs
@@ -26,7 +27,12 @@ data class RawAudioAnalysis(
     val introEndMs: Long,
     val outroStartMs: Long,
     val peakDropMs: Long,
-    val waveformPeaks: List<Float>
+    val waveformPeaks: List<Float>,
+    /** Normalized 0f..1f spectral brightness: warm/low-heavy tracks sit low, bright synth/pop high. */
+    val brightness: Float = 0f,
+    /** Normalized 0f..1f transient/onset punch: smooth ambient/vocal low, beat-driven tracks high. */
+    val punch: Float = 0f,
+    val analysisVersion: Int = DJ_ANALYSIS_VERSION
 )
 
 /**
@@ -64,6 +70,8 @@ class PcmTrackAnalyzer @Inject constructor() {
         val camelotKey = detectCamelotKey(monoPcm, safeSampleRate)
         val cues = computeCuePoints(monoPcm, safeSampleRate, effectiveDurationMs)
         val peaks = computeWaveformPeaks(monoPcm, bins)
+        val brightness = computeBrightness(monoPcm, safeSampleRate)
+        val punch = computePunch(monoPcm, safeSampleRate)
 
         return RawAudioAnalysis(
             bpm = if (bpm.isFinite()) bpm else 0f,
@@ -73,7 +81,10 @@ class PcmTrackAnalyzer @Inject constructor() {
             introEndMs = cues.first,
             outroStartMs = cues.second,
             peakDropMs = cues.third,
-            waveformPeaks = peaks
+            waveformPeaks = peaks,
+            brightness = brightness,
+            punch = punch,
+            analysisVersion = DJ_ANALYSIS_VERSION
         )
     }
 
@@ -392,6 +403,129 @@ class PcmTrackAnalyzer @Inject constructor() {
     }
 
     // ---------------------------------------------------------------------------------------------
+    // Mood / texture features: spectral brightness and transient punch (both 0f..1f)
+    // ---------------------------------------------------------------------------------------------
+    private fun computeBrightness(monoPcm: FloatArray, sampleRate: Int): Float {
+        val n = monoPcm.size
+        if (n < SPECTRAL_FFT_SIZE || sampleRate <= 0) return 0f
+
+        val fftSize = SPECTRAL_FFT_SIZE
+        val halfBins = fftSize / 2
+        val rawHop = if (n <= fftSize) {
+            fftSize
+        } else {
+            (n - fftSize) / (MAX_SPECTRAL_FRAMES - 1).coerceAtLeast(1)
+        }
+        val hop = max(fftSize / 2, rawHop)
+        val frameCount = min(
+            MAX_SPECTRAL_FRAMES,
+            if (n < fftSize) 0 else (n - fftSize) / hop + 1
+        )
+        if (frameCount <= 0) return 0f
+
+        val real = DoubleArray(fftSize)
+        val imag = DoubleArray(fftSize)
+        val hann = FftMath.hannWindow(fftSize)
+        val hzPerBin = sampleRate.toDouble() / fftSize.toDouble()
+
+        var magnitudeSum = 0.0
+        var weightedFrequencySum = 0.0
+        var lowBandPower = 0.0
+        var highBandPower = 0.0
+
+        for (frame in 0 until frameCount) {
+            val base = frame * hop
+            for (i in 0 until fftSize) {
+                val sample = monoPcm[base + i]
+                real[i] = if (sample.isFinite()) sample.toDouble() else 0.0
+                imag[i] = 0.0
+            }
+            FftMath.applyWindow(real, hann)
+            FftMath.fft(real, imag)
+
+            for (k in 1..halfBins) {
+                val mag = hypot(real[k], imag[k])
+                if (!mag.isFinite() || mag <= 0.0) continue
+                val freq = k * hzPerBin
+                val power = mag * mag
+                magnitudeSum += mag
+                weightedFrequencySum += freq * mag
+                if (freq < BRIGHTNESS_LOW_BAND_HZ) {
+                    lowBandPower += power
+                } else if (freq >= BRIGHTNESS_HIGH_BAND_HZ) {
+                    highBandPower += power
+                }
+            }
+        }
+
+        if (magnitudeSum <= SILENCE_THRESHOLD || weightedFrequencySum <= 0.0) return 0f
+        val centroidHz = weightedFrequencySum / magnitudeSum
+        if (!centroidHz.isFinite() || centroidHz <= 0.0) return 0f
+
+        val centroidNorm = (
+            (ln(centroidHz) - ln(BRIGHTNESS_MIN_HZ)) /
+                (ln(BRIGHTNESS_MAX_HZ) - ln(BRIGHTNESS_MIN_HZ))
+            ).coerceIn(0.0, 1.0)
+        val bandTotal = lowBandPower + highBandPower
+        val highRatio = if (bandTotal > SILENCE_THRESHOLD) {
+            (highBandPower / bandTotal).coerceIn(0.0, 1.0)
+        } else {
+            0.0
+        }
+        val brightness = 0.70 * centroidNorm + 0.30 * (highRatio / BRIGHTNESS_HIGH_RATIO_SPAN).coerceIn(0.0, 1.0)
+        return if (brightness.isFinite()) brightness.toFloat().coerceIn(0f, 1f) else 0f
+    }
+
+    private fun computePunch(monoPcm: FloatArray, sampleRate: Int): Float {
+        val n = monoPcm.size
+        if (n < PUNCH_MIN_SAMPLES || sampleRate <= 0) return 0f
+
+        val frameSize = max(64, sampleRate / 50) // 20 ms windows
+        val hop = max(32, frameSize / 2) // 10 ms hop
+        if (n < frameSize) return 0f
+        val frameCount = (n - frameSize) / hop + 1
+        if (frameCount < 2) return 0f
+
+        val frameRms = FloatArray(frameCount)
+        var sumRms = 0.0
+        var maxRms = 0.0
+        for (f in 0 until frameCount) {
+            val start = f * hop
+            var sumSquares = 0.0
+            for (i in 0 until frameSize) {
+                val sample = monoPcm[start + i]
+                if (!sample.isFinite()) continue
+                val v = sample.toDouble()
+                sumSquares += v * v
+            }
+            val rms = sqrt(sumSquares / frameSize)
+            frameRms[f] = rms.toFloat()
+            if (rms > 0.0) {
+                sumRms += rms
+                if (rms > maxRms) maxRms = rms
+            }
+        }
+
+        val meanRms = sumRms / frameCount
+        if (!meanRms.isFinite() || meanRms <= 1e-6 || maxRms <= 0.0) return 0f
+
+        var maxOnsetDelta = 0.0
+        for (f in 1 until frameCount) {
+            val delta = frameRms[f].toDouble() - frameRms[f - 1].toDouble()
+            if (delta > maxOnsetDelta) maxOnsetDelta = delta
+        }
+
+        val crest = maxRms / meanRms
+        val crestNorm = ((crest - PUNCH_CREST_FLOOR) / PUNCH_CREST_SPAN).coerceIn(0.0, 1.0)
+        val transientRatio = maxOnsetDelta / meanRms
+        val onsetNorm = (
+            (transientRatio - PUNCH_ONSET_FLOOR) / PUNCH_ONSET_SPAN
+            ).coerceIn(0.0, 1.0)
+        val punch = 0.45 * crestNorm + 0.55 * onsetNorm
+        return if (punch.isFinite()) punch.toFloat().coerceIn(0f, 1f) else 0f
+    }
+
+    // ---------------------------------------------------------------------------------------------
     // Cue points: intro end, outro start, 8-second peak drop
     // ---------------------------------------------------------------------------------------------
     private fun computeCuePoints(
@@ -559,6 +693,20 @@ class PcmTrackAnalyzer @Inject constructor() {
         const val MIN_LUFS = -40f
         const val MAX_LUFS = -3f
         const val SILENCE_THRESHOLD = 1e-12
+
+        const val SPECTRAL_FFT_SIZE = 2048
+        const val MAX_SPECTRAL_FRAMES = 256
+        const val BRIGHTNESS_LOW_BAND_HZ = 500.0
+        const val BRIGHTNESS_HIGH_BAND_HZ = 2000.0
+        const val BRIGHTNESS_MIN_HZ = 150.0
+        const val BRIGHTNESS_MAX_HZ = 5000.0
+        const val BRIGHTNESS_HIGH_RATIO_SPAN = 0.60
+
+        const val PUNCH_MIN_SAMPLES = 512
+        const val PUNCH_CREST_FLOOR = 1.2
+        const val PUNCH_CREST_SPAN = 3.8
+        const val PUNCH_ONSET_FLOOR = 0.15
+        const val PUNCH_ONSET_SPAN = 2.0
 
         // Krumhansl-Schmuckler key profiles (C = index 0 .. B = index 11).
         val MAJOR_PROFILE = doubleArrayOf(

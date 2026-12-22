@@ -120,6 +120,49 @@ class PcmTrackAnalyzerTest {
         assertEquals(200, veryShort.waveformPeaks.size)
     }
 
+    @Test
+    fun `brightness and punch separate warm smooth from bright beat driven tracks`() {
+        val seconds = 5
+        val totalSamples = sampleRate * seconds
+        val warmPcm = FloatArray(totalSamples) { i ->
+            (0.4 * sin(2.0 * PI * 180.0 * i / sampleRate)).toFloat()
+        }
+        val brightPcm = FloatArray(totalSamples) { i ->
+            (0.4 * sin(2.0 * PI * 3200.0 * i / sampleRate)).toFloat()
+        }
+        val beatPcm = FloatArray(totalSamples)
+        val beatInterval = (60.0 / 120.0 * sampleRate).roundToInt()
+        val clickLength = (sampleRate * 0.02).roundToInt()
+        var position = 0
+        while (position < beatPcm.size) {
+            for (i in 0 until clickLength) {
+                val idx = position + i
+                if (idx >= beatPcm.size) break
+                val t = i.toDouble() / sampleRate
+                beatPcm[idx] += (0.8 * exp(-t / 0.004) * sin(2.0 * PI * 1000.0 * t)).toFloat()
+            }
+            position += beatInterval
+        }
+
+        val analyzer = PcmTrackAnalyzer()
+        val warm = analyzer.analyze(warmPcm, sampleRate, seconds * 1000L)
+        val bright = analyzer.analyze(brightPcm, sampleRate, seconds * 1000L)
+        val beat = analyzer.analyze(beatPcm, sampleRate, seconds * 1000L)
+
+        assertTrue(warm.brightness in 0f..1f && bright.brightness in 0f..1f)
+        assertTrue(warm.punch in 0f..1f && beat.punch in 0f..1f)
+        assertTrue(
+            warm.brightness + 0.25f < bright.brightness,
+            "warm=${warm.brightness}, bright=${bright.brightness}"
+        )
+        assertTrue(
+            warm.punch + 0.20f < beat.punch,
+            "smooth=${warm.punch}, beat=${beat.punch}"
+        )
+        assertEquals(2, warm.analysisVersion)
+        assertEquals(2, beat.analysisVersion)
+    }
+
     private fun assertSafeDefaults(result: RawAudioAnalysis) {
         assertFalse(result.bpm.isNaN() || result.bpm.isInfinite())
         assertTrue(result.bpm >= 0f)

@@ -149,7 +149,10 @@ class DjAnalysisRepository @Inject constructor(
             peakDropMs = analysis.peakDropMs,
             waveformPeaksCsv = analysis.waveformPeaks.joinToString(","),
             analyzedAtMs = System.currentTimeMillis(),
-            isUserOverridden = preserveOverride
+            isUserOverridden = preserveOverride,
+            brightness = analysis.brightness,
+            punch = analysis.punch,
+            analysisVersion = analysis.analysisVersion
         )
     }
 
@@ -251,7 +254,8 @@ class DjAnalysisRepository @Inject constructor(
         durationMs: Long
     ): Boolean {
         val existing = trackAnalysisDao.getBySongId(songId) ?: return false
-        return existing.fileHash == computeFileHash(durationMs, uriOrPath)
+        return existing.fileHash == computeFileHash(durationMs, uriOrPath) &&
+            !existing.needsVibeReanalysis
     }
 
     /**
@@ -283,7 +287,18 @@ class DjAnalysisRepository @Inject constructor(
             introEndMs = introEndMs,
             outroStartMs = outroStartMs,
             peakDropMs = peakDropMs,
-            waveformPeaks = parseWaveformPeaks(waveformPeaksCsv)
+            waveformPeaks = parseWaveformPeaks(waveformPeaksCsv),
+            brightness = if (brightness.isFinite() && brightness >= 0f) {
+                brightness.coerceIn(0f, 1f)
+            } else {
+                0f
+            },
+            punch = if (punch.isFinite() && punch >= 0f) {
+                punch.coerceIn(0f, 1f)
+            } else {
+                0f
+            },
+            analysisVersion = analysisVersion
         )
     }
 

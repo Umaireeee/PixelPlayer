@@ -26,7 +26,7 @@ object DjModule {
             DjDatabase::class.java,
             DjDatabase.DB_NAME
         )
-            .fallbackToDestructiveMigration(true)
+            .addMigrations(DjDatabase.MIGRATION_1_2)
             .build()
     }
 

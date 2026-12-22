@@ -1,8 +1,10 @@
 package com.lostf1sh.pixelplayeross.dj.data.db
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.PrimaryKey
 import com.lostf1sh.pixelplayeross.dj.domain.CamelotKey
+import com.lostf1sh.pixelplayeross.dj.domain.DJ_ANALYSIS_VERSION
 import com.lostf1sh.pixelplayeross.dj.domain.TrackAudioProfile
 
 @Entity(tableName = "track_analysis")
@@ -19,8 +21,20 @@ data class TrackAnalysisEntity(
     val peakDropMs: Long,
     val waveformPeaksCsv: String,
     val analyzedAtMs: Long,
-    val isUserOverridden: Boolean = false
+    val isUserOverridden: Boolean = false,
+    @ColumnInfo(defaultValue = "-1.0")
+    val brightness: Float = MISSING_TEXTURE_VALUE,
+    @ColumnInfo(defaultValue = "-1.0")
+    val punch: Float = MISSING_TEXTURE_VALUE,
+    @ColumnInfo(defaultValue = "1")
+    val analysisVersion: Int = LEGACY_ANALYSIS_VERSION
 ) {
+    /** True when this row predates the vibe feature pass or lacks brightness/punch values. */
+    val needsVibeReanalysis: Boolean
+        get() = analysisVersion < DJ_ANALYSIS_VERSION ||
+            !brightness.isFinite() || brightness < 0f ||
+            !punch.isFinite() || punch < 0f
+
     fun toDomain(): TrackAudioProfile = TrackAudioProfile(
         songId = songId,
         bpm = if (bpm.isFinite()) bpm else 0f,
@@ -31,10 +45,19 @@ data class TrackAnalysisEntity(
         introEndMs = introEndMs.coerceAtLeast(0L),
         outroStartMs = outroStartMs.coerceAtLeast(0L),
         peakDropMs = peakDropMs.coerceAtLeast(0L),
-        waveformPeaks = parseWaveformPeaks(waveformPeaksCsv)
+        waveformPeaks = parseWaveformPeaks(waveformPeaksCsv),
+        brightness = normalizeTexture(brightness),
+        punch = normalizeTexture(punch),
+        analysisVersion = analysisVersion
     )
 
     companion object {
+        const val MISSING_TEXTURE_VALUE = -1f
+        const val LEGACY_ANALYSIS_VERSION = 1
+        const val CURRENT_ANALYSIS_VERSION = DJ_ANALYSIS_VERSION
+
+        private fun normalizeTexture(value: Float): Float =
+            if (value.isFinite() && value >= 0f) value.coerceIn(0f, 1f) else 0f
         private fun parseWaveformPeaks(csv: String): List<Float> {
             if (csv.isBlank()) return emptyList()
             return csv.split(',')
