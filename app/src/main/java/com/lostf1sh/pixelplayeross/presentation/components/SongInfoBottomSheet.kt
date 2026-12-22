@@ -144,6 +144,7 @@ fun SongInfoBottomSheet(
     songInfoViewModel: SongInfoBottomSheetViewModel = hiltViewModel(),
     playerViewModel: PlayerViewModel = sharedPlayerViewModel(),
     keepPlayingViewModel: KeepPlayingViewModel = hiltViewModel(),
+    onStartVibeQueue: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     var showEditSheet by remember { mutableStateOf(false) }
@@ -595,6 +596,31 @@ fun SongInfoBottomSheet(
                                                     Spacer(Modifier.width(8.dp))
                                                     Text(stringResource(R.string.action_queue_next))
                                                 }
+                                            }
+                                        }
+
+                                        item {
+                                            FilledTonalButton(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .heightIn(min = 66.dp),
+                                                colors = ButtonDefaults.filledTonalButtonColors(
+                                                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                                                ),
+                                                shape = CircleShape,
+                                                onClick = {
+                                                    onDismiss()
+                                                    if (onStartVibeQueue != null) {
+                                                        onStartVibeQueue()
+                                                    } else {
+                                                        playerViewModel.startVibeQueueFromSong(song)
+                                                    }
+                                                }
+                                            ) {
+                                                Icon(Icons.Rounded.AutoFixHigh, contentDescription = null)
+                                                Spacer(Modifier.width(8.dp))
+                                                Text("Start Vibe Queue")
                                             }
                                         }
 

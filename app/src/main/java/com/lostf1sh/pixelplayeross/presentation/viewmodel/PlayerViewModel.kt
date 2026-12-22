@@ -70,6 +70,12 @@ import com.lostf1sh.pixelplayeross.utils.PlaybackSpeedUtils
 import com.lostf1sh.pixelplayeross.utils.SearchPlaybackQueue
 import com.lostf1sh.pixelplayeross.data.repository.LyricsSearchResult
 import com.lostf1sh.pixelplayeross.data.repository.MusicRepository
+import com.lostf1sh.pixelplayeross.dj.data.analysis.DjAnalysisRepository
+import com.lostf1sh.pixelplayeross.dj.domain.DJ_ANALYSIS_VERSION
+import com.lostf1sh.pixelplayeross.dj.domain.TrackVibeCandidate
+import com.lostf1sh.pixelplayeross.dj.domain.VibePreset
+import com.lostf1sh.pixelplayeross.dj.domain.VibeQueueEngine
+import com.lostf1sh.pixelplayeross.dj.domain.toVibeCandidate
 import com.lostf1sh.pixelplayeross.data.service.MusicNotificationProvider
 import com.lostf1sh.pixelplayeross.data.service.MusicService
 import com.lostf1sh.pixelplayeross.data.service.SleepTimerSession
@@ -276,6 +282,12 @@ private data class ResolvedAlbumSelection(
     val wasTrimmed: Boolean
 )
 
+private data class VibeQueueBuildResult(
+    val songs: List<Song>,
+    val analyzedCount: Int,
+    val staleOrMissingIds: List<String>
+)
+
 @androidx.annotation.OptIn(UnstableApi::class)
 @SuppressLint("LogNotTimber")
 @OptIn(coil.annotation.ExperimentalCoilApi::class, ExperimentalCoroutinesApi::class)
@@ -311,7 +323,8 @@ class PlayerViewModel @Inject constructor(
     val playlistSelectionStateHolder: PlaylistSelectionStateHolder,
     private val sessionToken: SessionToken,
     private val mediaControllerFactory: com.lostf1sh.pixelplayeross.data.media.MediaControllerFactory,
-    private val dispatchers: DispatcherProvider
+    private val dispatchers: DispatcherProvider,
+    private val djAnalysisRepository: DjAnalysisRepository
 ) : ViewModel() {
 
     private val _playerUiState = MutableStateFlow(PlayerUiState())
@@ -3083,6 +3096,165 @@ class PlayerViewModel @Inject constructor(
      */
     fun showAndPlaySearchSong(song: Song, results: List<Song>, queueName: String) {
         playSongs(results, song, queueName, searchPlayback = true)
+    }
+
+    fun startVibeQueueFromSong(seedSong: Song, maxTracks: Int = 35) {
+        viewModelScope.launch {
+            val result = try {
+                withContext(Dispatchers.IO) {
+                    buildVibeQueueFromSeed(seedSong, maxTracks)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Timber.e(error, "Failed to build vibe queue from song %s", seedSong.id)
+                return@launch
+            }
+            if (result.songs.isEmpty()) return@launch
+            if (result.analyzedCount < 3) {
+                sendToast("Starting vibe queue — scanning library in background...")
+            }
+            playVibeQueue(result.songs, seedSong, "Vibe Queue")
+        }
+    }
+
+    fun startVibePreset(preset: VibePreset, maxTracks: Int = 35) {
+        viewModelScope.launch {
+            val result = try {
+                withContext(Dispatchers.IO) {
+                    buildVibePresetQueue(preset, maxTracks)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Timber.e(error, "Failed to build vibe preset queue for %s", preset.name)
+                return@launch
+            }
+            if (result.songs.isEmpty()) {
+                djAnalysisRepository.triggerBackgroundScan(result.staleOrMissingIds)
+                sendToast("Scanning library for vibe profiles...")
+                return@launch
+            }
+            playVibeQueue(result.songs, result.songs.first(), "Vibe Queue")
+        }
+    }
+
+    private suspend fun buildVibeQueueFromSeed(
+        seedSong: Song,
+        maxTracks: Int
+    ): VibeQueueBuildResult {
+        val localSongs = djAnalysisRepository.getLocalSongs()
+        val songsById = LinkedHashMap<String, Song>()
+        songsById[seedSong.id] = seedSong
+        localSongs.forEach { songsById.putIfAbsent(it.id, it) }
+        val profiles = djAnalysisRepository
+            .getProfilesForSongs(songsById.keys.toList())
+            .toMutableMap()
+
+        val seedProfile = profiles[seedSong.id]
+        if (seedProfile == null || seedProfile.analysisVersion < DJ_ANALYSIS_VERSION) {
+            val uriOrPath = seedSong.contentUriString.ifBlank { seedSong.path }
+            if (uriOrPath.isNotBlank()) {
+                djAnalysisRepository.analyzeSongNow(seedSong.id, uriOrPath, seedSong.duration)
+                    ?.let { profiles[seedSong.id] = it }
+            }
+        }
+
+        val staleOrMissingIds = songsById.values
+            .filter { song ->
+                val profile = profiles[song.id]
+                profile == null || profile.analysisVersion < DJ_ANALYSIS_VERSION
+            }
+            .map { it.id }
+        if (staleOrMissingIds.isNotEmpty()) {
+            djAnalysisRepository.triggerBackgroundScan(staleOrMissingIds)
+        }
+
+        val freshProfiles = profiles.filterValues {
+            it.analysisVersion >= DJ_ANALYSIS_VERSION
+        }
+        val pool = songsById.values.mapNotNull { song ->
+            val profile = freshProfiles[song.id] ?: return@mapNotNull null
+            profile.toVibeCandidate(artist = song.artist, title = song.title)
+        }
+        val seedCandidate = freshProfiles[seedSong.id]
+            ?.toVibeCandidate(artist = seedSong.artist, title = seedSong.title)
+            ?: profiles[seedSong.id]
+                ?.toVibeCandidate(artist = seedSong.artist, title = seedSong.title)
+            ?: TrackVibeCandidate(
+                songId = seedSong.id,
+                artist = seedSong.artist,
+                title = seedSong.title,
+                durationMs = seedSong.duration
+            )
+
+        val orderedIds = VibeQueueEngine.buildSeedQueue(seedCandidate, pool, maxTracks)
+        val orderedSongs = buildList {
+            add(seedSong)
+            val seen = hashSetOf(seedSong.id)
+            for (id in orderedIds) {
+                if (!seen.add(id)) continue
+                songsById[id]?.let { add(it) }
+            }
+        }
+        return VibeQueueBuildResult(
+            songs = orderedSongs,
+            analyzedCount = freshProfiles.keys.count { it in songsById },
+            staleOrMissingIds = staleOrMissingIds
+        )
+    }
+
+    private suspend fun buildVibePresetQueue(
+        preset: VibePreset,
+        maxTracks: Int
+    ): VibeQueueBuildResult {
+        val localSongs = djAnalysisRepository.getLocalSongs()
+        val songsById = localSongs.associateBy { it.id }
+        val profiles = djAnalysisRepository.getProfilesForSongs(songsById.keys.toList())
+
+        val staleOrMissingIds = songsById.values
+            .filter { song ->
+                val profile = profiles[song.id]
+                profile == null || profile.analysisVersion < DJ_ANALYSIS_VERSION
+            }
+            .map { it.id }
+        if (staleOrMissingIds.isNotEmpty()) {
+            djAnalysisRepository.triggerBackgroundScan(staleOrMissingIds)
+        }
+
+        val pool = songsById.values.mapNotNull { song ->
+            val profile = profiles[song.id]
+                ?.takeIf { it.analysisVersion >= DJ_ANALYSIS_VERSION }
+                ?: return@mapNotNull null
+            profile.toVibeCandidate(artist = song.artist, title = song.title)
+        }
+        val orderedIds = VibeQueueEngine.buildPresetQueue(preset, pool, maxTracks)
+        val orderedSongs = orderedIds.mapNotNull { songsById[it] }
+        return VibeQueueBuildResult(
+            songs = orderedSongs,
+            analyzedCount = pool.size,
+            staleOrMissingIds = staleOrMissingIds
+        )
+    }
+
+    private fun playVibeQueue(songs: List<Song>, startSong: Song, queueName: String) {
+        if (songs.isEmpty()) return
+        cancelPendingFullQueuePlayback()
+        val requestToken = beginDirectPlaybackRequest()
+        directPlaybackJob = viewModelScope.launch {
+            transitionSchedulerJob?.cancel()
+            playbackStateHolder.updateStablePlayerState { it.copy(isShuffleEnabled = false) }
+            syncShuffleStateWithSession(false)
+            queueStateHolder.setOriginalQueueOrder(songs, List(songs.size) { null })
+            internalPlaySongs(
+                songsToPlay = songs,
+                startSong = startSong,
+                queueName = queueName
+            )
+            if (requestToken == directPlaybackToken) {
+                directPlaybackJob = null
+            }
+        }
     }
 
     fun playSongs(

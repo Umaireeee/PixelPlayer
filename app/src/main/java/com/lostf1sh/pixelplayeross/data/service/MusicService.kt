@@ -598,6 +598,7 @@ class MusicService : MediaLibraryService() {
                 if (sessionId > 0) {
                     engine.setExternalAudioEffectsActive(true)
                     externalAudioEffectSession.open(sessionId)
+                    engine.clearExternalEffectsRebindNeeded()
                 } else {
                     externalAudioEffectSession.close()
                     engine.setExternalAudioEffectsActive(false)
@@ -1538,13 +1539,15 @@ class MusicService : MediaLibraryService() {
     private var lastExternalEffectsRebindAtMs = 0L
 
     /**
-     * Re-announces the active audio session when playback starts or resumes. Another app
-     * playing in between can leave external effect apps (Wavelet, V4A, ...) detached even
-     * though our session id is unchanged, so bypass the open() dedup here.
+     * Re-announces the active audio session only when external effect apps may have been
+     * detached (focus loss, player rebuild, or session id change). A plain pause/unpause
+     * leaves the effect chain attached, so reopening here would only reset Wavelet's filter
+     * buffer and cause an audible click.
      */
     private fun rebindExternalAudioEffects(player: Player) {
         val sessionId = runCatching { player.audioSessionId }.getOrDefault(0)
         if (sessionId <= 0) return
+        if (!engine.externalEffectsRebindNeeded) return
         val now = SystemClock.elapsedRealtime()
         // playWhenReady and isPlaying both fire for one resume; only announce once.
         if (sessionId == lastExternalEffectsRebindSessionId &&
@@ -1554,6 +1557,7 @@ class MusicService : MediaLibraryService() {
         }
         lastExternalEffectsRebindSessionId = sessionId
         lastExternalEffectsRebindAtMs = now
+        engine.clearExternalEffectsRebindNeeded()
         engine.setExternalAudioEffectsActive(true)
         externalAudioEffectSession.reopen(sessionId)
     }
@@ -1586,8 +1590,9 @@ class MusicService : MediaLibraryService() {
             }
 
             if (isPlaying) {
-                replayGainProcessor.onPlaybackStarted(playPauseFadeDurationMs.toLong())
-                replayGainProcessor.reapplyLastAppliedVolume(player)
+                val fadeDurationMs = playPauseFadeDurationMs.toLong()
+                replayGainProcessor.onPlaybackStarted(fadeDurationMs)
+                replayGainProcessor.reapplyLastAppliedVolume(player, fadeDurationMs)
                 rebindExternalAudioEffects(player)
             } else {
                 replayGainProcessor.onPlaybackPaused()

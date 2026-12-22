@@ -105,6 +105,12 @@ class ReplayGainProcessor(
         userVolumeCaptureSuppressed = true
         userVolumeCaptureResumeJob = scope.launch {
             delay(fadeDurationMs + 50L)
+            if (!enabled &&
+                engine.masterPlayer.isPlaying &&
+                engine.masterPlayer.volume <= 0.01f
+            ) {
+                setPlayerVolume(engine.masterPlayer, safeUserVolume())
+            }
             userVolumeCaptureSuppressed = false
             userVolumeCaptureResumeJob = null
         }
@@ -153,10 +159,11 @@ class ReplayGainProcessor(
      * crossfade is running, preventing a brief full-volume spike on resume,
      * same-track seeks, and queue edits.
      */
-    fun reapplyLastAppliedVolume(player: Player) {
+    fun reapplyLastAppliedVolume(player: Player, resumeFadeDurationMs: Long = 0L) {
         if (engine.isTransitionRunning()) return
         if (!enabled) {
             clearAppliedReplayGainState()
+            if (resumeFadeDurationMs > 0L) return
             setPlayerVolume(player, safeUserVolume())
             return
         }

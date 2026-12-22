@@ -555,6 +555,25 @@ class DualPlayerEngine @Inject constructor(
      */
     @Volatile
     private var externalAudioEffectsActive = false
+
+    /**
+     * True only when external effect apps may have been detached: audio focus was lost,
+     * the players were rebuilt, or the audio session id changed. A plain pause/resume
+     * leaves the effect chain attached, so MusicService can avoid reopening the session
+     * and resetting Wavelet's filter buffer.
+     */
+    @Volatile
+    var externalEffectsRebindNeeded: Boolean = true
+        private set
+
+    private fun markExternalEffectsRebindNeeded() {
+        externalEffectsRebindNeeded = true
+    }
+
+    fun clearExternalEffectsRebindNeeded() {
+        externalEffectsRebindNeeded = false
+    }
+
     private var audioEffectsOffloadJob: Job? = null
     private val transitionRunTracker = TransitionRunTracker()
     private var transitionJob: Job? = null
@@ -732,6 +751,13 @@ class DualPlayerEngine @Inject constructor(
     private val _activeAudioSessionId = MutableStateFlow(0)
     val activeAudioSessionId: StateFlow<Int> = _activeAudioSessionId.asStateFlow()
 
+    private fun updateActiveAudioSessionId(audioSessionId: Int) {
+        if (_activeAudioSessionId.value != audioSessionId) {
+            _activeAudioSessionId.value = audioSessionId
+            markExternalEffectsRebindNeeded()
+        }
+    }
+
     private val _activeDecoderInfo = MutableStateFlow<ActiveDecoderInfo?>(null)
     val activeDecoderInfo: StateFlow<ActiveDecoderInfo?> = _activeDecoderInfo.asStateFlow()
 
@@ -808,6 +834,7 @@ class DualPlayerEngine @Inject constructor(
         when (focusChange) {
             AudioManager.AUDIOFOCUS_LOSS -> {
                 Timber.tag("TransitionDebug").d("AudioFocus LOSS. Pausing.")
+                markExternalEffectsRebindNeeded()
                 rememberVolumeBeforeFocusLoss()
                 isFocusLossPause = false
                 audioFocusLost = true
@@ -819,6 +846,7 @@ class DualPlayerEngine @Inject constructor(
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
                 Timber.tag("TransitionDebug").d("AudioFocus LOSS_TRANSIENT/CAN_DUCK. Pausing.")
+                markExternalEffectsRebindNeeded()
                 val auxiliaryPlayer = playerB
                 isFocusLossPause = shouldResumeAfterTransientAudioFocusLoss(
                     masterPlayWhenReady = playerA.playWhenReady,
@@ -973,7 +1001,7 @@ class DualPlayerEngine @Inject constructor(
 
         override fun onAudioSessionIdChanged(audioSessionId: Int) {
             if (audioSessionId != 0 && _activeAudioSessionId.value != audioSessionId) {
-                _activeAudioSessionId.value = audioSessionId
+                updateActiveAudioSessionId(audioSessionId)
                 Timber.tag("TransitionDebug").d("Master audio session changed: %d", audioSessionId)
             }
         }
@@ -1234,6 +1262,7 @@ class DualPlayerEngine @Inject constructor(
         }
         registerBluetoothOffloadMonitor()
 
+        markExternalEffectsRebindNeeded()
         _activeAudioSessionId.value = playerA.audioSessionId
         isReleased = false
         queueSnapshot = emptyList()
@@ -1476,6 +1505,7 @@ class DualPlayerEngine @Inject constructor(
         }
         resetPreparedWindowState()
 
+        markExternalEffectsRebindNeeded()
         _activeAudioSessionId.value = playerA.audioSessionId
         onPlayerSwappedListeners.forEach { it(playerA) }
         if (state.promotedPresentedAuxiliary) {
@@ -2386,7 +2416,7 @@ class DualPlayerEngine @Inject constructor(
         if (playerA.playWhenReady) requestAudioFocus()
 
         onPlayerSwappedListeners.forEach { it(playerA) }
-        _activeAudioSessionId.value = playerA.audioSessionId
+        updateActiveAudioSessionId(playerA.audioSessionId)
 
         playerB?.pause()
         playerB?.stop()

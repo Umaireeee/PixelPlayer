@@ -9,7 +9,9 @@ import android.content.Intent
 import androidx.activity.compose.ReportDrawnWhen
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.DragInteraction
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.foundation.layout.Arrangement
@@ -32,6 +34,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -93,6 +96,7 @@ import androidx.lifecycle.compose.currentStateAsState
 import com.lostf1sh.pixelplayeross.R
 import com.lostf1sh.pixelplayeross.data.model.Song
 import com.lostf1sh.pixelplayeross.data.preferences.CollagePattern
+import com.lostf1sh.pixelplayeross.dj.domain.VibePreset
 import com.lostf1sh.pixelplayeross.presentation.components.AlbumArtCollage
 import com.lostf1sh.pixelplayeross.presentation.components.collage.HomeCollageWideRowPadding
 import com.lostf1sh.pixelplayeross.presentation.components.collage.HomeCollageWideWeight
@@ -472,6 +476,35 @@ fun HomeScreen(
                 ),
                 verticalArrangement = Arrangement.spacedBy(24.dp)
             ) {
+                item(
+                    key = "vibe_presets",
+                    contentType = "vibe_presets"
+                ) {
+                    val vibePresets = remember {
+                        listOf(
+                            VibePreset.LATE_NIGHT to "Late Night",
+                            VibePreset.FOCUS to "Focus",
+                            VibePreset.GROOVE to "Groove",
+                            VibePreset.PEAK to "Peak"
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        vibePresets.forEach { (preset, label) ->
+                            AssistChip(
+                                onClick = { playerViewModel.startVibePreset(preset) },
+                                label = { Text(text = label) }
+                            )
+                        }
+                    }
+                }
+
                 if (yourMixSongs.isEmpty()) {
                     item(
                         key = "your_mix_placeholder",
