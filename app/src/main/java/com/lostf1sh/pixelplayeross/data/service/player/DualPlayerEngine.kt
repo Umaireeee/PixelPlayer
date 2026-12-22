@@ -45,6 +45,7 @@ import com.lostf1sh.pixelplayeross.data.equalizer.EqualizerManager
 import com.lostf1sh.pixelplayeross.data.model.AudioOutputMode
 import com.lostf1sh.pixelplayeross.data.model.TransitionSettings
 import com.lostf1sh.pixelplayeross.data.offline.CloudOfflineRepository
+import com.lostf1sh.pixelplayeross.dj.domain.DjMixCurve
 import com.lostf1sh.pixelplayeross.dj.dsp.DjBassSwapAudioProcessor
 import com.lostf1sh.pixelplayeross.utils.MediaItemBuilder
 import com.lostf1sh.pixelplayeross.utils.envelope
@@ -71,6 +72,7 @@ import timber.log.Timber
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.coroutines.resume
+import kotlin.math.abs
 
 import com.lostf1sh.pixelplayeross.data.navidrome.NavidromeStreamProxy
 
@@ -817,6 +819,51 @@ class DualPlayerEngine @Inject constructor(
     private val bassSwapProcessors = java.util.WeakHashMap<ExoPlayer, DjBassSwapAudioProcessor>()
     private var masterLufsGainScale: Float = 1f
     private var auxiliaryLufsGainScale: Float = 1f
+    private var tempoGlideJob: Job? = null
+    @Volatile
+    private var tempoLockActive: Boolean = false
+
+    fun isTempoLockActive(): Boolean = tempoLockActive
+
+    private fun cancelTempoGlide(resetPlayerSpeed: Boolean = false) {
+        tempoGlideJob?.cancel()
+        tempoGlideJob = null
+        val wasActive = tempoLockActive
+        tempoLockActive = false
+        if (resetPlayerSpeed && wasActive && ::playerA.isInitialized) {
+            if (abs(playerA.playbackParameters.speed - 1f) > 0.002f) {
+                playerA.setPlaybackParameters(PlaybackParameters(1f, 1f))
+            }
+        }
+    }
+
+    /**
+     * Smoothly returns the promoted incoming track from its beat-matched tempo ratio back to 1x
+     * once the blend has finished, keeping the pitch untouched.
+     */
+    private fun startTempoGlideBack(player: ExoPlayer, fromRatio: Float) {
+        tempoGlideJob?.cancel()
+        tempoLockActive = true
+        tempoGlideJob = scope.launch {
+            val steps = 20
+            for (i in 1..steps) {
+                delay(30L)
+                if (!tempoLockActive) return@launch
+                val t = i.toFloat() / steps
+                val eased = t * t * (3f - 2f * t)
+                val speed = fromRatio + (1f - fromRatio) * eased
+                if (::playerA.isInitialized && playerA === player) {
+                    playerA.setPlaybackParameters(PlaybackParameters(speed, 1f))
+                }
+            }
+            if (::playerA.isInitialized && playerA === player) {
+                playerA.setPlaybackParameters(PlaybackParameters(1f, 1f))
+            }
+            tempoLockActive = false
+            tempoGlideJob = null
+        }
+    }
+
     private var lastPlayWhenReadyAtMs: Long = 0L
     private var lastPlayingAtMs: Long = 0L
     private var lastSeekAtMs: Long = 0L
@@ -1580,6 +1627,7 @@ class DualPlayerEngine @Inject constructor(
     }
 
     private fun cancelTransitionForPlayerRebuild() {
+        cancelTempoGlide(resetPlayerSpeed = false)
         if (!transitionRunning && transitionJob == null) return
 
         invalidateActiveTransition()
@@ -2232,6 +2280,11 @@ class DualPlayerEngine @Inject constructor(
 
             auxiliaryPlayer.stop()
             auxiliaryPlayer.clearMediaItems()
+            if (abs(auxiliaryPlayer.playbackParameters.speed - 1f) > 0.002f ||
+                abs(auxiliaryPlayer.playbackParameters.pitch - 1f) > 0.002f
+            ) {
+                auxiliaryPlayer.setPlaybackParameters(PlaybackParameters(1f, 1f))
+            }
 
             if (targetIndex != C.INDEX_UNSET && snapshot.isNotEmpty()) {
                 val count = snapshot.size
@@ -2261,6 +2314,7 @@ class DualPlayerEngine @Inject constructor(
 
     fun cancelNext() {
         val shouldPublishMasterPlayer = auxiliaryPlayerPresented
+        cancelTempoGlide(resetPlayerSpeed = true)
         invalidateActiveTransition()
         resetPreparedWindowState()
         resetAllBassSwapProcessors()
@@ -2343,7 +2397,15 @@ class DualPlayerEngine @Inject constructor(
         playerB?.let { bassSwapProcessors[it]?.targetGainScale = clamped }
     }
 
-    fun performTransition(settings: TransitionSettings, bassSwap: Boolean = false, equalPower: Boolean = false) {
+    fun performTransition(
+        settings: TransitionSettings,
+        bassSwap: Boolean = false,
+        equalPower: Boolean = false,
+        useRideTakeover: Boolean = false,
+        takeoverProgress: Float = 0.55f,
+        incomingTempoRatio: Float = 1f
+    ) {
+        cancelTempoGlide(resetPlayerSpeed = false)
         transitionJob?.cancel()
         if (volumeBeforeTransition == null) {
             volumeBeforeTransition = playerA.volume.takeIf { it.isFinite() && it > 0f } ?: 1f
@@ -2353,12 +2415,20 @@ class DualPlayerEngine @Inject constructor(
         auxiliaryPlayerPresented = false
         transitionJob = scope.launch {
             try {
-                performOverlapTransition(settings, bassSwap, equalPower)
+                performOverlapTransition(
+                    settings = settings,
+                    bassSwap = bassSwap,
+                    equalPower = equalPower,
+                    useRideTakeover = useRideTakeover,
+                    takeoverProgress = takeoverProgress,
+                    incomingTempoRatio = incomingTempoRatio
+                )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 if (transitionRunTracker.isCurrent(transitionRunId)) {
                     Timber.tag("TransitionDebug").e(e, "Error performing transition")
+                    cancelTempoGlide(resetPlayerSpeed = true)
                     restoreVolumeBeforeTransition()
                     setPauseAtEndOfMediaItems(false)
                     playerB?.stop()
@@ -2376,7 +2446,14 @@ class DualPlayerEngine @Inject constructor(
         }
     }
 
-    private suspend fun performOverlapTransition(settings: TransitionSettings, bassSwap: Boolean = false, equalPower: Boolean = false) {
+    private suspend fun performOverlapTransition(
+        settings: TransitionSettings,
+        bassSwap: Boolean = false,
+        equalPower: Boolean = false,
+        useRideTakeover: Boolean = false,
+        takeoverProgress: Float = 0.55f,
+        incomingTempoRatio: Float = 1f
+    ) {
         val auxiliaryPlayer = playerB
         if (auxiliaryPlayer == null || auxiliaryPlayer.mediaItemCount == 0) {
             restoreVolumeBeforeTransition()
@@ -2403,6 +2480,20 @@ class DualPlayerEngine @Inject constructor(
         outgoingBassSwap?.highPassMix = 0f
         incomingBassSwap?.setHighPassMixImmediate(if (bassSwap) 0.95f else 0f)
 
+        val outgoingSpeed = outgoingPlayer.playbackParameters.speed
+        val shouldTempoLock = incomingTempoRatio.isFinite() &&
+            incomingTempoRatio in 0.94f..1.06f &&
+            abs(incomingTempoRatio - 1f) > 0.005f &&
+            abs(outgoingSpeed - 1f) <= 0.005f &&
+            !builtOutputMode.usesFloatOutput &&
+            !auxiliaryOutputMode.usesFloatOutput
+        var appliedTempoRatio: Float? = null
+        if (shouldTempoLock) {
+            tempoLockActive = true
+            appliedTempoRatio = incomingTempoRatio
+            incomingPlayer.setPlaybackParameters(PlaybackParameters(incomingTempoRatio, 1f))
+        }
+
         if (!playerA.isPlaying && playerA.playbackState == Player.STATE_READY) playerA.play()
         auxiliaryPlayer.playWhenReady = true
         auxiliaryPlayer.play()
@@ -2423,41 +2514,50 @@ class DualPlayerEngine @Inject constructor(
             val progress = (elapsed.toFloat() / duration).coerceIn(0f, 1f)
             val volIn: Float
             val volOut: Float
-            if (equalPower) {
-                val angle = progress * (Math.PI * 0.5)
-                volIn = kotlin.math.sin(angle).toFloat()
-                volOut = kotlin.math.cos(angle).toFloat()
+            if (useRideTakeover) {
+                val frame = DjMixCurve.evaluate(progress, takeoverProgress, bassSwap)
+                volIn = frame.volIn
+                volOut = frame.volOut
+                if (bassSwap) {
+                    outgoingBassSwap?.highPassMix = frame.outHighPassMix
+                    incomingBassSwap?.highPassMix = frame.inHighPassMix
+                }
             } else {
-                volIn = envelope(progress, settings.curveIn)
-                volOut = 1f - envelope(progress, settings.curveOut)
+                if (equalPower) {
+                    val angle = progress * (Math.PI * 0.5)
+                    volIn = kotlin.math.sin(angle).toFloat()
+                    volOut = kotlin.math.cos(angle).toFloat()
+                } else {
+                    volIn = envelope(progress, settings.curveIn)
+                    volOut = 1f - envelope(progress, settings.curveOut)
+                }
+                if (bassSwap) {
+                    val maxHp = 0.95f
+                    val outHp: Float
+                    val inHp: Float
+                    when {
+                        progress <= 0.42f -> {
+                            outHp = 0f
+                            inHp = maxHp
+                        }
+                        progress >= 0.58f -> {
+                            outHp = maxHp
+                            inHp = 0f
+                        }
+                        else -> {
+                            val t = ((progress - 0.42f) / 0.16f).coerceIn(0f, 1f)
+                            val swapAngle = t * (Math.PI * 0.5)
+                            outHp = (1f - kotlin.math.cos(swapAngle).toFloat()) * maxHp
+                            inHp = (1f - kotlin.math.sin(swapAngle).toFloat()) * maxHp
+                        }
+                    }
+                    outgoingBassSwap?.highPassMix = outHp
+                    incomingBassSwap?.highPassMix = inHp
+                }
             }
             val incomingTarget = incomingTrackReplayGainVolume ?: 1f
             incomingPlayer.volume = (volIn * incomingTarget).coerceIn(0f, 1f)
             outgoingPlayer.volume = (volOut * outgoingStartVolume).coerceIn(0f, 1f)
-
-            if (bassSwap) {
-                val maxHp = 0.95f
-                val outHp: Float
-                val inHp: Float
-                when {
-                    progress <= 0.42f -> {
-                        outHp = 0f
-                        inHp = maxHp
-                    }
-                    progress >= 0.58f -> {
-                        outHp = maxHp
-                        inHp = 0f
-                    }
-                    else -> {
-                        val t = ((progress - 0.42f) / 0.16f).coerceIn(0f, 1f)
-                        val swapAngle = t * (Math.PI * 0.5)
-                        outHp = (1f - kotlin.math.cos(swapAngle).toFloat()) * maxHp
-                        inHp = (1f - kotlin.math.sin(swapAngle).toFloat()) * maxHp
-                    }
-                }
-                outgoingBassSwap?.highPassMix = outHp
-                incomingBassSwap?.highPassMix = inHp
-            }
 
             if (elapsed >= duration) break
             delay(stepMs)
@@ -2505,6 +2605,11 @@ class DualPlayerEngine @Inject constructor(
         playerB?.clearMediaItems()
 
         setPauseAtEndOfMediaItems(false)
+
+        val tempoRatio = appliedTempoRatio
+        if (tempoRatio != null) {
+            startTempoGlideBack(incomingPlayer, tempoRatio)
+        }
     }
 
     private fun ensureQueueSnapshot(): List<MediaItem> {
@@ -2662,6 +2767,7 @@ class DualPlayerEngine @Inject constructor(
     }
 
     fun release() {
+        cancelTempoGlide(resetPlayerSpeed = true)
         invalidateActiveTransition()
         unregisterBluetoothOffloadMonitor()
         preResolutionJob?.cancel()

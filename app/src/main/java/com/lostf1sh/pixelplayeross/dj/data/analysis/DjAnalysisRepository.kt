@@ -128,7 +128,11 @@ class DjAnalysisRepository @Inject constructor(
         val analysis = pcmTrackAnalyzer.analyze(
             monoPcm = decoded.samples,
             sampleRate = decoded.sampleRate,
-            durationMs = effectiveDurationMs
+            durationMs = effectiveDurationMs,
+            introPcm = decoded.introSamples,
+            introSliceStartMs = decoded.introStartMs,
+            outroPcm = decoded.outroSamples,
+            outroSliceStartMs = decoded.outroStartMs
         )
 
         val preserveOverride = existing?.isUserOverridden == true
@@ -152,7 +156,11 @@ class DjAnalysisRepository @Inject constructor(
             isUserOverridden = preserveOverride,
             brightness = analysis.brightness,
             punch = analysis.punch,
-            analysisVersion = analysis.analysisVersion
+            analysisVersion = analysis.analysisVersion,
+            audioStartMs = analysis.audioStartMs,
+            audioEndMs = analysis.audioEndMs,
+            introBeatPhaseMs = analysis.introBeatPhaseMs,
+            outroBeatPhaseMs = analysis.outroBeatPhaseMs
         )
     }
 
@@ -161,6 +169,14 @@ class DjAnalysisRepository @Inject constructor(
             TrackAnalysisWorker.enqueue(workManager, songIds)
         } catch (t: Throwable) {
             Timber.tag(TAG).e(t, "Failed to enqueue DJ track analysis scan")
+        }
+    }
+
+    fun triggerBackgroundScanIfNeeded() {
+        try {
+            TrackAnalysisWorker.enqueueIfIdle(workManager)
+        } catch (t: Throwable) {
+            Timber.tag(TAG).e(t, "Failed to enqueue idle DJ track analysis scan")
         }
     }
 
@@ -298,7 +314,11 @@ class DjAnalysisRepository @Inject constructor(
             } else {
                 0f
             },
-            analysisVersion = analysisVersion
+            analysisVersion = analysisVersion,
+            audioStartMs = audioStartMs.coerceAtLeast(0L),
+            audioEndMs = audioEndMs.coerceAtLeast(0L),
+            introBeatPhaseMs = introBeatPhaseMs,
+            outroBeatPhaseMs = outroBeatPhaseMs
         )
     }
 

@@ -14,6 +14,7 @@ import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 import kotlin.math.sqrt
 
 /**
@@ -32,7 +33,11 @@ data class RawAudioAnalysis(
     val brightness: Float = 0f,
     /** Normalized 0f..1f transient/onset punch: smooth ambient/vocal low, beat-driven tracks high. */
     val punch: Float = 0f,
-    val analysisVersion: Int = DJ_ANALYSIS_VERSION
+    val analysisVersion: Int = DJ_ANALYSIS_VERSION,
+    val audioStartMs: Long = 0L,
+    val audioEndMs: Long = 0L,
+    val introBeatPhaseMs: Long = -1L,
+    val outroBeatPhaseMs: Long = -1L
 )
 
 /**
@@ -45,7 +50,11 @@ class PcmTrackAnalyzer @Inject constructor() {
         monoPcm: FloatArray,
         sampleRate: Int,
         durationMs: Long,
-        peakBins: Int = 200
+        peakBins: Int = 200,
+        introPcm: FloatArray? = null,
+        introSliceStartMs: Long = 0L,
+        outroPcm: FloatArray? = null,
+        outroSliceStartMs: Long = 0L
     ): RawAudioAnalysis {
         val bins = peakBins.coerceAtLeast(0)
         val safeSampleRate = sampleRate.coerceAtLeast(0)
@@ -60,7 +69,11 @@ class PcmTrackAnalyzer @Inject constructor() {
                 introEndMs = 0L,
                 outroStartMs = effectiveDurationMs,
                 peakDropMs = 0L,
-                waveformPeaks = List(bins) { 0f }
+                waveformPeaks = List(bins) { 0f },
+                audioStartMs = 0L,
+                audioEndMs = effectiveDurationMs,
+                introBeatPhaseMs = -1L,
+                outroBeatPhaseMs = -1L
             )
         }
 
@@ -76,21 +89,58 @@ class PcmTrackAnalyzer @Inject constructor() {
             upperMidExcitation = spectral.upperMidExcitation
         )
         val camelotKey = detectCamelotKey(monoPcm, safeSampleRate)
-        val cues = computeCuePoints(monoPcm, safeSampleRate, effectiveDurationMs)
+        val cues = computeCuePoints(
+            monoPcm = monoPcm,
+            sampleRate = safeSampleRate,
+            durationMs = effectiveDurationMs,
+            introPcm = introPcm,
+            introSliceStartMs = introSliceStartMs,
+            outroPcm = outroPcm,
+            outroSliceStartMs = outroSliceStartMs
+        )
         val peaks = computeWaveformPeaks(monoPcm, bins)
+
+        val bodyDurationMs = monoPcm.size.toLong() * 1000L / safeSampleRate.toLong()
+        val bodyIsFullTrack = introPcm == null && outroPcm == null &&
+            bodyDurationMs >= effectiveDurationMs - 2_000L
+        val introSource = introPcm?.takeIf { it.isNotEmpty() }
+            ?: if (bodyIsFullTrack) monoPcm else null
+        val introOffset = if (introPcm != null) introSliceStartMs else 0L
+        val outroSource = outroPcm?.takeIf { it.isNotEmpty() }
+            ?: if (bodyIsFullTrack) monoPcm else null
+        val outroOffset = if (outroPcm != null) outroSliceStartMs else 0L
+
+        val introBeatPhaseMs = computeBeatPhaseMs(
+            slice = introSource,
+            sliceStartMs = introOffset,
+            sampleRate = safeSampleRate,
+            bpm = tempo.bpm,
+            beatStrength = tempo.beatStrength
+        )
+        val outroBeatPhaseMs = computeBeatPhaseMs(
+            slice = outroSource,
+            sliceStartMs = outroOffset,
+            sampleRate = safeSampleRate,
+            bpm = tempo.bpm,
+            beatStrength = tempo.beatStrength
+        )
 
         return RawAudioAnalysis(
             bpm = if (tempo.bpm.isFinite()) tempo.bpm else 0f,
             camelotKey = camelotKey,
             energy = energy,
             lufs = lufs,
-            introEndMs = cues.first,
-            outroStartMs = cues.second,
-            peakDropMs = cues.third,
+            introEndMs = cues.introEndMs,
+            outroStartMs = cues.outroStartMs,
+            peakDropMs = cues.peakDropMs,
             waveformPeaks = peaks,
             brightness = spectral.brightness,
             punch = punch,
-            analysisVersion = DJ_ANALYSIS_VERSION
+            analysisVersion = DJ_ANALYSIS_VERSION,
+            audioStartMs = cues.audioStartMs,
+            audioEndMs = cues.audioEndMs,
+            introBeatPhaseMs = introBeatPhaseMs,
+            outroBeatPhaseMs = outroBeatPhaseMs
         )
     }
 
@@ -692,75 +742,312 @@ class PcmTrackAnalyzer @Inject constructor() {
     }
 
     // ---------------------------------------------------------------------------------------------
-    // Cue points: intro end, outro start, 8-second peak drop
+    // Cue points: real 3-zone edge detection, audio trim, and kick-band beat phase
     // ---------------------------------------------------------------------------------------------
-    private fun computeCuePoints(
-        monoPcm: FloatArray,
-        sampleRate: Int,
-        durationMs: Long
-    ): Triple<Long, Long, Long> {
-        if (monoPcm.isEmpty() || sampleRate <= 0) {
-            return Triple(0L, durationMs.coerceAtLeast(0L), 0L)
-        }
+    private data class EdgeCueResult(
+        val audioStartMs: Long,
+        val introEndMs: Long,
+        val outroStartMs: Long,
+        val audioEndMs: Long,
+        val peakDropMs: Long
+    )
 
-        val windowSamples = (sampleRate / 4).coerceAtLeast(1)
-        val windowCount = max(1, monoPcm.size / windowSamples)
-        val windowRms = FloatArray(windowCount)
-
+    private fun computeWindowRms(samples: FloatArray, windowSamples: Int): FloatArray {
+        val safeWindow = windowSamples.coerceAtLeast(1)
+        val windowCount = max(1, samples.size / safeWindow)
+        val rms = FloatArray(windowCount)
         for (w in 0 until windowCount) {
-            val start = w * windowSamples
-            val end = min(monoPcm.size, start + windowSamples)
+            val start = w * safeWindow
+            val end = min(samples.size, start + safeWindow)
             var sumSquares = 0.0
             var count = 0
             for (i in start until end) {
-                val sample = monoPcm[i]
+                val sample = samples[i]
                 if (!sample.isFinite()) continue
                 val v = sample.toDouble()
                 sumSquares += v * v
                 count++
             }
-            windowRms[w] = if (count > 0) sqrt(sumSquares / count).toFloat() else 0f
+            rms[w] = if (count > 0) sqrt(sumSquares / count).toFloat() else 0f
+        }
+        return rms
+    }
+
+    private fun computeCuePoints(
+        monoPcm: FloatArray,
+        sampleRate: Int,
+        durationMs: Long,
+        introPcm: FloatArray?,
+        introSliceStartMs: Long,
+        outroPcm: FloatArray?,
+        outroSliceStartMs: Long
+    ): EdgeCueResult {
+        val effectiveDurationMs = durationMs.coerceAtLeast(0L)
+        if (monoPcm.isEmpty() || sampleRate <= 0) {
+            return EdgeCueResult(
+                audioStartMs = 0L,
+                introEndMs = 0L,
+                outroStartMs = effectiveDurationMs,
+                audioEndMs = effectiveDurationMs,
+                peakDropMs = 0L
+            )
         }
 
+        val bodyRms = computeWindowRms(monoPcm, (sampleRate / 4).coerceAtLeast(1))
         var maxRms = 0f
-        for (r in windowRms) if (r > maxRms) maxRms = r
+        for (r in bodyRms) if (r > maxRms) maxRms = r
         if (!maxRms.isFinite() || maxRms <= 1e-7f) {
-            return Triple(0L, durationMs.coerceAtLeast(0L), 0L)
+            return EdgeCueResult(
+                audioStartMs = 0L,
+                introEndMs = 0L,
+                outroStartMs = effectiveDurationMs,
+                audioEndMs = effectiveDurationMs,
+                peakDropMs = 0L
+            )
         }
 
-        val sorted = windowRms.copyOf().also { it.sort() }
-        val median = sorted[sorted.size / 2].let { if (it > 0f) it else maxRms }
-        val introThreshold = median * 0.35f
-        val outroThreshold = median * 0.30f
+        val sorted = bodyRms.copyOf().also { it.sort() }
+        val percentile = sorted[
+            (sorted.size * 0.60).toInt().coerceIn(0, sorted.lastIndex)
+        ]
+        val bodyRefRms = if (percentile.isFinite() && percentile > 1e-7f) {
+            percentile
+        } else {
+            maxRms
+        }
 
-        var firstLoud = -1
-        for (i in 0 until windowCount) {
-            if (windowRms[i] >= introThreshold) {
-                firstLoud = i
-                break
+        val bodyDurationMs = monoPcm.size.toLong() * 1000L / sampleRate.toLong()
+        val bodyIsFullTrack = introPcm == null && outroPcm == null &&
+            bodyDurationMs >= effectiveDurationMs - 2_000L
+
+        // ---- Intro slice: audio start silence trim + intro drop / wind-up end ----
+        val introSource = introPcm?.takeIf { it.isNotEmpty() }
+            ?: if (bodyIsFullTrack) monoPcm else null
+        val introOffset = if (introPcm != null) introSliceStartMs else 0L
+        var audioStartMs = 0L
+        var introEndMs = 0L
+        if (introSource != null && bodyRefRms > 1e-6f) {
+            val winSamples = max(1, sampleRate / 10)
+            val stepMs = winSamples * 1000.0 / sampleRate.toDouble()
+            val rms = computeWindowRms(introSource, winSamples)
+            val activeThreshold = max(bodyRefRms * 0.06f, 0.008f)
+            var firstActiveIdx = -1
+            for (i in rms.indices) {
+                if (rms[i] >= activeThreshold) {
+                    firstActiveIdx = i
+                    break
+                }
+            }
+            if (firstActiveIdx >= 0) {
+                val maxAudioStart = min(8_000L, effectiveDurationMs / 6L).coerceAtLeast(0L)
+                audioStartMs = (introOffset + (firstActiveIdx * stepMs).toLong())
+                    .coerceIn(0L, maxAudioStart)
+
+                val earlyEnd = min(rms.size, firstActiveIdx + 20)
+                var earlySum = 0.0
+                for (i in firstActiveIdx until earlyEnd) earlySum += rms[i]
+                val earlyAvg = if (earlyEnd > firstActiveIdx) {
+                    (earlySum / (earlyEnd - firstActiveIdx)).toFloat()
+                } else {
+                    0f
+                }
+                if (earlyAvg >= bodyRefRms * 0.62f) {
+                    introEndMs = audioStartMs
+                } else {
+                    val scanCapMs = min(18_000L, effectiveDurationMs / 3L).coerceAtLeast(0L)
+                    val introEndCap = min(20_000L, effectiveDurationMs / 3L)
+                        .coerceAtLeast(audioStartMs)
+                    var found = false
+                    for (i in firstActiveIdx until rms.size) {
+                        val tMs = i * stepMs
+                        if (tMs > scanCapMs) break
+
+                        var sum3 = 0.0
+                        var count3 = 0
+                        for (j in max(0, i - 2)..i) {
+                            sum3 += rms[j]
+                            count3++
+                        }
+                        val roll3 = (sum3 / count3).toFloat()
+
+                        val prevStart = max(firstActiveIdx, i - 15)
+                        var prevSum = 0.0
+                        var prevCount = 0
+                        for (j in prevStart until i) {
+                            prevSum += rms[j]
+                            prevCount++
+                        }
+                        val prevAvg = if (prevCount > 0) {
+                            (prevSum / prevCount).toFloat()
+                        } else {
+                            0f
+                        }
+
+                        val strongDrop = roll3 >= bodyRefRms * 0.58f
+                        val gradualLift = i >= firstActiveIdx + 15 &&
+                            roll3 >= bodyRefRms * 0.42f &&
+                            prevAvg > 1e-5f &&
+                            roll3 >= prevAvg * 1.65f
+                        if (strongDrop || gradualLift) {
+                            introEndMs = (introOffset + (i * stepMs).toLong())
+                                .coerceIn(audioStartMs, introEndCap)
+                            found = true
+                            break
+                        }
+                    }
+                    if (!found) introEndMs = audioStartMs
+                }
+            } else {
+                audioStartMs = 0L
+                introEndMs = 0L
+            }
+        } else {
+            audioStartMs = 0L
+            introEndMs = 0L
+        }
+
+        // ---- Outro slice: outro wind-down start + real audio end trim ----
+        val outroSource = outroPcm?.takeIf { it.isNotEmpty() }
+            ?: if (bodyIsFullTrack) monoPcm else null
+        val outroOffset = if (outroPcm != null) outroSliceStartMs else 0L
+        var audioEndMs = effectiveDurationMs
+        var outroStartMs = effectiveDurationMs
+        if (outroSource != null && bodyRefRms > 1e-6f) {
+            val winSamples = max(1, sampleRate / 10)
+            val stepMs = winSamples * 1000.0 / sampleRate.toDouble()
+            val rms = computeWindowRms(outroSource, winSamples)
+
+            var lastActiveIdx = -1
+            val activeThreshold = max(bodyRefRms * 0.12f, 0.010f)
+            for (i in rms.size - 1 downTo 0) {
+                if (rms[i] >= activeThreshold) {
+                    lastActiveIdx = i
+                    break
+                }
+            }
+            val rawAudioEndMs = if (lastActiveIdx >= 0) {
+                outroOffset + ((lastActiveIdx + 1) * stepMs).toLong() + 300L
+            } else {
+                effectiveDurationMs
+            }
+            val minAudioEnd = max(
+                (effectiveDurationMs * 0.70).toLong(),
+                effectiveDurationMs - 24_000L
+            ).coerceAtLeast(0L)
+            val maxAudioEnd = effectiveDurationMs.coerceAtLeast(minAudioEnd)
+            audioEndMs = rawAudioEndMs.coerceIn(minAudioEnd, maxAudioEnd)
+
+            var lastFullIdx = -1
+            val scanStart = lastActiveIdx.coerceAtLeast(0)
+            for (i in scanStart downTo 0) {
+                var sum5 = 0.0
+                var count5 = 0
+                for (j in max(0, i - 4)..i) {
+                    sum5 += rms[j]
+                    count5++
+                }
+                val roll5 = (sum5 / count5).toFloat()
+                if (roll5 >= bodyRefRms * 0.60f) {
+                    lastFullIdx = i
+                    break
+                }
+            }
+            val rawOutroStartMs = if (lastFullIdx >= 0) {
+                outroOffset + ((lastFullIdx + 1) * stepMs).toLong()
+            } else {
+                audioEndMs
+            }
+            val minOutroStart = max(
+                (effectiveDurationMs * 0.72).toLong(),
+                audioEndMs - 18_000L
+            ).coerceAtLeast(0L)
+            val maxOutroStart = audioEndMs.coerceAtLeast(minOutroStart)
+            outroStartMs = rawOutroStartMs.coerceIn(minOutroStart, maxOutroStart)
+        } else {
+            audioEndMs = effectiveDurationMs
+            outroStartMs = effectiveDurationMs
+        }
+
+        val peakDropMs = computePeakDropMs(monoPcm, sampleRate, effectiveDurationMs)
+        return EdgeCueResult(
+            audioStartMs = audioStartMs,
+            introEndMs = introEndMs,
+            outroStartMs = outroStartMs,
+            audioEndMs = audioEndMs,
+            peakDropMs = peakDropMs
+        )
+    }
+
+    private fun computeBeatPhaseMs(
+        slice: FloatArray?,
+        sliceStartMs: Long,
+        sampleRate: Int,
+        bpm: Float,
+        beatStrength: Float
+    ): Long {
+        if (slice == null || slice.size < sampleRate || sampleRate <= 0 ||
+            !bpm.isFinite() || bpm !in 65f..170f || beatStrength < 0.18f
+        ) {
+            return -1L
+        }
+        val beatPeriodMs = 60_000.0 / bpm.toDouble()
+        if (!beatPeriodMs.isFinite() || beatPeriodMs <= 0.0) return -1L
+
+        val rc = 1.0 / (2.0 * PI * 180.0)
+        val dt = 1.0 / sampleRate.toDouble()
+        val a = (dt / (rc + dt)).toFloat()
+
+        val frameSize = max(1, sampleRate / 100)
+        val frameCount = slice.size / frameSize
+        if (frameCount <= 1) return -1L
+        val frameRms = FloatArray(frameCount)
+
+        var y = 0f
+        var cursor = 0
+        for (f in 0 until frameCount) {
+            var sumSquares = 0.0
+            for (i in 0 until frameSize) {
+                val raw = slice[cursor++]
+                val x = if (raw.isFinite()) raw else 0f
+                y += a * (x - y)
+                sumSquares += y.toDouble() * y.toDouble()
+            }
+            frameRms[f] = sqrt(sumSquares / frameSize).toFloat()
+        }
+
+        val binCount = (beatPeriodMs / 10.0).roundToInt().coerceIn(16, 120)
+        val hist = DoubleArray(binCount)
+        val frameDurationMs = frameSize * 1000.0 / sampleRate.toDouble()
+        for (f in 1 until frameCount) {
+            val flux = max(0.0, (frameRms[f] - frameRms[f - 1]).toDouble())
+            if (flux <= 0.0) continue
+            val tMs = f * frameDurationMs
+            val phaseFrac = (tMs % beatPeriodMs) / beatPeriodMs
+            val bin = (phaseFrac * binCount).toInt().coerceIn(0, binCount - 1)
+            hist[bin] += flux
+        }
+
+        val smoothed = DoubleArray(binCount)
+        for (b in 0 until binCount) {
+            smoothed[b] = 0.25 * hist[(b - 1 + binCount) % binCount] +
+                0.50 * hist[b] +
+                0.25 * hist[(b + 1) % binCount]
+        }
+        var bestBin = 0
+        var bestValue = smoothed[0]
+        for (b in 1 until binCount) {
+            if (smoothed[b] > bestValue) {
+                bestValue = smoothed[b]
+                bestBin = b
             }
         }
+        if (bestValue <= 1e-9) return -1L
 
-        var lastLoud = -1
-        for (i in windowCount - 1 downTo 0) {
-            if (windowRms[i] >= outroThreshold) {
-                lastLoud = i
-                break
-            }
-        }
-
-        val windowMs = windowSamples.toDouble() * 1000.0 / sampleRate.toDouble()
-        val rawIntroMs = if (firstLoud >= 0) (firstLoud * windowMs).toLong() else 0L
-        val introCap = min(30_000L, durationMs / 3L).coerceAtLeast(0L)
-        val introEndMs = rawIntroMs.coerceIn(0L, introCap)
-
-        val rawOutroMs = if (lastLoud >= 0) ((lastLoud + 1) * windowMs).toLong() else durationMs
-        val outroFloor = (durationMs * 2L / 3L).coerceAtLeast(0L)
-        val outroStartMs = rawOutroMs.coerceIn(outroFloor, durationMs.coerceAtLeast(outroFloor))
-
-        val peakDropMs = computePeakDropMs(monoPcm, sampleRate, durationMs)
-
-        return Triple(introEndMs, outroStartMs, peakDropMs)
+        val localPhaseMs = (bestBin.toDouble() + 0.5) * beatPeriodMs / binCount.toDouble()
+        val absPhaseMs = ((sliceStartMs.toDouble() + localPhaseMs) % beatPeriodMs +
+            beatPeriodMs) % beatPeriodMs
+        return absPhaseMs.roundToLong()
+            .coerceIn(0L, beatPeriodMs.roundToLong().coerceAtLeast(1L))
     }
 
     private fun computePeakDropMs(

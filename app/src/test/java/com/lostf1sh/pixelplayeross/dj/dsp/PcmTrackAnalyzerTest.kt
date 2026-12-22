@@ -1,5 +1,6 @@
 package com.lostf1sh.pixelplayeross.dj.dsp
 
+import com.lostf1sh.pixelplayeross.dj.domain.DJ_ANALYSIS_VERSION
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
@@ -64,7 +65,7 @@ class PcmTrackAnalyzerTest {
 
     @Test
     fun `detects intro end outro start and 200 waveform peaks`() {
-        val durationMs = 20_000L
+        val durationMs = 30_000L
         val totalSamples = (sampleRate * durationMs / 1000L).toInt()
         val pcm = FloatArray(totalSamples)
         val introSamples = sampleRate * 5
@@ -159,8 +160,8 @@ class PcmTrackAnalyzerTest {
             warm.punch + 0.20f < beat.punch,
             "smooth=${warm.punch}, beat=${beat.punch}"
         )
-        assertEquals(3, warm.analysisVersion)
-        assertEquals(3, beat.analysisVersion)
+        assertEquals(DJ_ANALYSIS_VERSION, warm.analysisVersion)
+        assertEquals(DJ_ANALYSIS_VERSION, beat.analysisVersion)
     }
 
     @Test
@@ -279,6 +280,118 @@ class PcmTrackAnalyzerTest {
             groove.energy > tone.energy + 0.20f,
             "Expected bass-heavy groove energy above pure tone: tone=${tone.energy}, groove=${groove.energy}"
         )
+    }
+
+    @Test
+    fun `three zone edge slices detect silence trim, intro drop, outro wind-down, and real audio end`() {
+        val sr = 11_025
+        val durationMs = 180_000L
+        val bodyPcm = FloatArray(sr * 18) { i ->
+            val t = i.toDouble() / sr
+            (0.7 * sin(2.0 * PI * 440.0 * t)).toFloat()
+        }
+        val introPcm = FloatArray(sr * 16) { i ->
+            val t = i.toDouble() / sr
+            when {
+                t < 1.5 -> 0f
+                t < 8.0 -> (0.18 * sin(2.0 * PI * 220.0 * t)).toFloat()
+                else -> (0.7 * sin(2.0 * PI * 440.0 * t)).toFloat()
+            }
+        }
+        val outroPcm = FloatArray(sr * 28) { i ->
+            val t = i.toDouble() / sr
+            when {
+                t < 14.0 -> (0.7 * sin(2.0 * PI * 440.0 * t)).toFloat()
+                t < 23.0 -> (0.22 * sin(2.0 * PI * 330.0 * t)).toFloat()
+                else -> 0f
+            }
+        }
+
+        val analysis = PcmTrackAnalyzer().analyze(
+            monoPcm = bodyPcm,
+            sampleRate = sr,
+            durationMs = durationMs,
+            introPcm = introPcm,
+            introSliceStartMs = 0L,
+            outroPcm = outroPcm,
+            outroSliceStartMs = 152_000L
+        )
+
+        assertTrue(
+            analysis.audioStartMs in 1_200L..1_900L,
+            "audioStartMs=${analysis.audioStartMs}"
+        )
+        assertTrue(
+            analysis.introEndMs in 7_400L..8_800L,
+            "introEndMs=${analysis.introEndMs}"
+        )
+        assertTrue(
+            analysis.outroStartMs in 164_500L..167_500L,
+            "outroStartMs=${analysis.outroStartMs}"
+        )
+        assertTrue(
+            analysis.audioEndMs in 174_500L..176_000L,
+            "audioEndMs=${analysis.audioEndMs}"
+        )
+        assertEquals(DJ_ANALYSIS_VERSION, analysis.analysisVersion)
+    }
+
+    @Test
+    fun `beat phase aligns consistently on 120 BPM kick trains across intro and outro slices`() {
+        val sr = 11_025
+        val durationMs = 120_000L
+        fun fillKicks(pcm: FloatArray) {
+            val kickLength = (sr * 0.18).roundToInt()
+            var beat = 0L
+            while (true) {
+                val startSample = (((200L + beat * 500L) * sr) / 1000L).toInt()
+                if (startSample >= pcm.size) break
+                for (i in 0 until kickLength) {
+                    val idx = startSample + i
+                    if (idx >= pcm.size) break
+                    val t = i.toDouble() / sr
+                    val envelope = exp(-t / 0.045)
+                    pcm[idx] += (0.9 * envelope * sin(2.0 * PI * 90.0 * t)).toFloat()
+                }
+                beat++
+            }
+        }
+
+        val bodyPcm = FloatArray(sr * 18).also(::fillKicks)
+        val introPcm = FloatArray(sr * 16).also(::fillKicks)
+        val outroPcm = FloatArray(sr * 28).also(::fillKicks)
+
+        val analysis = PcmTrackAnalyzer().analyze(
+            monoPcm = bodyPcm,
+            sampleRate = sr,
+            durationMs = durationMs,
+            introPcm = introPcm,
+            introSliceStartMs = 0L,
+            outroPcm = outroPcm,
+            outroSliceStartMs = 92_000L
+        )
+
+        assertTrue(
+            analysis.introBeatPhaseMs >= 0L,
+            "introBeatPhaseMs=${analysis.introBeatPhaseMs}"
+        )
+        assertTrue(
+            analysis.outroBeatPhaseMs >= 0L,
+            "outroBeatPhaseMs=${analysis.outroBeatPhaseMs}"
+        )
+        assertTrue(
+            circularDistanceMs(analysis.introBeatPhaseMs, 200L, 500L) <= 45L,
+            "introBeatPhaseMs=${analysis.introBeatPhaseMs}"
+        )
+        assertTrue(
+            circularDistanceMs(analysis.outroBeatPhaseMs, 200L, 500L) <= 45L,
+            "outroBeatPhaseMs=${analysis.outroBeatPhaseMs}"
+        )
+    }
+
+    private fun circularDistanceMs(a: Long, b: Long, periodMs: Long): Long {
+        val diff = ((a - b) % periodMs + periodMs) % periodMs
+        return minOf(diff, periodMs - diff)
     }
 
     private fun assertSafeDefaults(result: RawAudioAnalysis) {

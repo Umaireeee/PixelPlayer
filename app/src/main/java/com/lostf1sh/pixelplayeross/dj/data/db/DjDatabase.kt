@@ -13,7 +13,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         DeviceMixProfileEntity::class,
         TrackSemanticEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 abstract class DjDatabase : RoomDatabase() {
@@ -65,6 +65,24 @@ abstract class DjDatabase : RoomDatabase() {
                         PRIMARY KEY(`songId`)
                     )
                     """.trimIndent()
+                )
+            }
+        }
+
+        /** Non-destructive 3 -> 4 upgrade: adds real 3-zone intro/outro silence & beat-phase columns. */
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE track_analysis ADD COLUMN audioStartMs INTEGER NOT NULL DEFAULT 0"
+                )
+                db.execSQL(
+                    "ALTER TABLE track_analysis ADD COLUMN audioEndMs INTEGER NOT NULL DEFAULT 0"
+                )
+                db.execSQL(
+                    "ALTER TABLE track_analysis ADD COLUMN introBeatPhaseMs INTEGER NOT NULL DEFAULT -1"
+                )
+                db.execSQL(
+                    "ALTER TABLE track_analysis ADD COLUMN outroBeatPhaseMs INTEGER NOT NULL DEFAULT -1"
                 )
             }
         }

@@ -142,6 +142,7 @@ class TransitionController @Inject constructor(
             }
 
             override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
+                if (engine.isTempoLockActive()) return
                 if (!engine.isTransitionRunning() && engine.masterPlayer.isPlaying) {
                     engine.masterPlayer.currentMediaItem?.let { scheduleTransitionFor(it) }
                 }
@@ -451,6 +452,9 @@ class TransitionController @Inject constructor(
                 val incomingStartPositionMs = cuePlan?.incomingStartPositionMs ?: 0L
                 val useBassSwap = cuePlan?.useBassSwap ?: false
                 val useEqualPower = cuePlan?.useEqualPower ?: false
+                val useRideTakeover = cuePlan?.useRideTakeover ?: false
+                val takeoverProgress = cuePlan?.takeoverProgress ?: 0.55f
+                val incomingTempoRatio = cuePlan?.incomingTempoRatio ?: 1f
                 val preparePoint = (transitionPoint - PREPARE_NEXT_LEAD_TIME_MS).coerceAtLeast(0L)
 
                 Timber.tag("TransitionDebug").d(
@@ -474,7 +478,10 @@ class TransitionController @Inject constructor(
                         engine.performTransition(
                             effectiveSettings.copy(durationMs = adjustedDuration.toInt()),
                             bassSwap = useBassSwap,
-                            equalPower = useEqualPower
+                            equalPower = useEqualPower,
+                            useRideTakeover = useRideTakeover,
+                            takeoverProgress = takeoverProgress,
+                            incomingTempoRatio = incomingTempoRatio
                         )
                     } else {
                         Timber.tag("TransitionDebug").w("Too close to end (%d ms left). Skipping to avoid glitch.", remaining)
@@ -541,7 +548,10 @@ class TransitionController @Inject constructor(
                         engine.performTransition(
                             effectiveSettings.copy(durationMs = adjustedDuration.toInt()),
                             bassSwap = useBassSwap,
-                            equalPower = useEqualPower
+                            equalPower = useEqualPower,
+                            useRideTakeover = useRideTakeover,
+                            takeoverProgress = takeoverProgress,
+                            incomingTempoRatio = incomingTempoRatio
                         )
                     } else {
                         Timber.tag("TransitionDebug").w("Too close to end (%d ms left). Skipping to avoid glitch.", remaining)

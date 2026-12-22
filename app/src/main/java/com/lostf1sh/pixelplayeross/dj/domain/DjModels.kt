@@ -1,7 +1,7 @@
 package com.lostf1sh.pixelplayeross.dj.domain
 
 /** Bumped whenever the PCM analyzer gains new cached features that require a refresh. */
-const val DJ_ANALYSIS_VERSION = 3
+const val DJ_ANALYSIS_VERSION = 4
 
 /** Bumped whenever the semantic enrichment prompt/schema changes and requires re-tagging. */
 const val DJ_SEMANTIC_VERSION = 1
@@ -74,7 +74,11 @@ data class TrackAudioProfile(
     val filePath: String = "",
     val brightness: Float = 0f,
     val punch: Float = 0f,
-    val analysisVersion: Int = DJ_ANALYSIS_VERSION
+    val analysisVersion: Int = DJ_ANALYSIS_VERSION,
+    val audioStartMs: Long = 0L,
+    val audioEndMs: Long = 0L,
+    val introBeatPhaseMs: Long = -1L,
+    val outroBeatPhaseMs: Long = -1L
 )
 
 data class SmartReorderConfig(

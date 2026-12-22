@@ -1843,6 +1843,7 @@ class MusicService : MediaLibraryService() {
      * song's own speed while it has one, otherwise the default speed.
      */
     private fun applyPlaybackSpeed(player: Player) {
+        if (engine.isTempoLockActive()) return
         val speed = songPlaybackSpeedOverride
             ?.takeIf { it.first == player.currentMediaItem?.mediaId }
             ?.second

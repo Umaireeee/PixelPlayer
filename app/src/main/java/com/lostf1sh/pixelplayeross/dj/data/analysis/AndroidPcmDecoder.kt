@@ -16,14 +16,19 @@ import timber.log.Timber
 
 /**
  * PCM captured from a single local track, already downmixed to mono and decimated to ~11025 Hz.
- * For long tracks this holds a capped 22-second analysis window starting around 42% into the
- * track; [sampleRate] is always the exact post-decimation rate and [durationMs] still reports
- * the full track duration when it is known.
+ * For long tracks [samples] holds a capped body analysis window starting around 42% into the
+ * track, while [introSamples] and [outroSamples] hold dedicated edge slices. [sampleRate] is
+ * always the exact post-decimation rate and [durationMs] still reports the full track duration
+ * when it is known.
  */
 data class DecodedMonoPcm(
     val samples: FloatArray,
     val sampleRate: Int,
-    val durationMs: Long
+    val durationMs: Long,
+    val introSamples: FloatArray? = null,
+    val introStartMs: Long = 0L,
+    val outroSamples: FloatArray? = null,
+    val outroStartMs: Long = 0L
 )
 
 /**
@@ -59,181 +64,119 @@ class AndroidPcmDecoder @Inject constructor(
 
             val knownDurationUs = inputFormat.longOrDefault(MediaFormat.KEY_DURATION, 0L)
             val knownDurationMs = if (knownDurationUs > 0L) knownDurationUs / 1000L else 0L
-            // One seek at most: long tracks decode a single mid-track analysis slice, while
-            // short tracks decode from the start so their intro is captured accurately.
-            if (knownDurationUs > SHORT_TRACK_MAX_DURATION_US) {
-                val seekUs = (knownDurationUs * SEEK_FRACTION_NUMERATOR) /
-                    SEEK_FRACTION_DENOMINATOR
-                runCatching {
-                    extractor.seekTo(seekUs.coerceAtLeast(0L), MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-                }
-            }
 
-            var originalSampleRate = inputFormat.intOrDefault(
+            val originalSampleRate = inputFormat.intOrDefault(
                 MediaFormat.KEY_SAMPLE_RATE,
                 DEFAULT_SAMPLE_RATE
             ).coerceAtLeast(1)
-            var channelCount = inputFormat.intOrDefault(
+            val channelCount = inputFormat.intOrDefault(
                 MediaFormat.KEY_CHANNEL_COUNT,
                 1
             ).coerceAtLeast(1)
 
             // Integer step (not ceil) so 48 kHz decimates by exactly 4 to 12000 Hz, and the
             // analyzer always receives the true post-decimation sample rate.
-            var decimationStep = decimationStepFor(originalSampleRate)
-            var effectiveSampleRate = (originalSampleRate / decimationStep).coerceAtLeast(1)
-            var maxOutputSamples = maxSamplesFor(effectiveSampleRate)
+            val decimationStep = decimationStepFor(originalSampleRate)
+            val effectiveSampleRate = (originalSampleRate / decimationStep).coerceAtLeast(1)
+            val ctx = DecoderContext(
+                originalSampleRate = originalSampleRate,
+                channelCount = channelCount,
+                pcmEncoding = AudioFormat.ENCODING_PCM_16BIT,
+                decimationStep = decimationStep,
+                effectiveSampleRate = effectiveSampleRate
+            )
 
-            codec = MediaCodec.createDecoderByType(mime)
-            codec.configure(inputFormat, null, null, 0)
-            codec.start()
+            val activeCodec = MediaCodec.createDecoderByType(mime)
+            codec = activeCodec
+            activeCodec.configure(inputFormat, null, null, 0)
+            activeCodec.start()
 
-            val accumulator = FloatAccumulator(maxOutputSamples)
-            val downsampler = PcmDownsampler(decimationStep, accumulator, maxOutputSamples)
-            val bufferInfo = MediaCodec.BufferInfo()
-
-            var inputDone = false
-            var outputDone = false
-            var pcmEncoding = AudioFormat.ENCODING_PCM_16BIT
-            var idleLoops = 0
-
-            while (!outputDone && accumulator.size < maxOutputSamples) {
-                if (System.nanoTime() - startedNanos > WALL_CLOCK_CAP_NS) {
-                    Timber.tag(TAG).w("Decode wall-clock cap reached for %s", uriOrPath)
-                    break
+            if (knownDurationUs <= 0L || knownDurationUs <= SHORT_TRACK_MAX_DURATION_US) {
+                val full = decodeWindow(
+                    extractor = extractor,
+                    codec = activeCodec,
+                    ctx = ctx,
+                    seekUs = null,
+                    maxWindowMs = SHORT_TRACK_WINDOW_MS,
+                    keepTailOnly = false,
+                    startedNanos = startedNanos
+                )
+                if (full == null || full.samples.isEmpty()) {
+                    Timber.tag(TAG).w("Decoder produced no PCM samples for %s", uriOrPath)
+                    return null
                 }
-
-                var progressed = false
-
-                if (!inputDone) {
-                    val inputIndex = codec.dequeueInputBuffer(DEQUEUE_TIMEOUT_US)
-                    if (inputIndex >= 0) {
-                        val inputBuffer = codec.getInputBuffer(inputIndex)
-                        if (inputBuffer == null) {
-                            codec.queueInputBuffer(
-                                inputIndex,
-                                0,
-                                0,
-                                0L,
-                                MediaCodec.BUFFER_FLAG_END_OF_STREAM
-                            )
-                            inputDone = true
-                        } else {
-                            inputBuffer.clear()
-                            val sampleSize = extractor.readSampleData(inputBuffer, 0)
-                            if (sampleSize < 0) {
-                                codec.queueInputBuffer(
-                                    inputIndex,
-                                    0,
-                                    0,
-                                    0L,
-                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM
-                                )
-                                inputDone = true
-                            } else {
-                                val presentationTimeUs = extractor.sampleTime.coerceAtLeast(0L)
-                                codec.queueInputBuffer(
-                                    inputIndex,
-                                    0,
-                                    sampleSize,
-                                    presentationTimeUs,
-                                    0
-                                )
-                                extractor.advance()
-                            }
-                        }
-                        progressed = true
-                    }
-                }
-
-                val outputIndex = codec.dequeueOutputBuffer(bufferInfo, DEQUEUE_TIMEOUT_US)
-                when {
-                    outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                        val outputFormat = codec.outputFormat
-                        val outRate = outputFormat.intOrDefault(
-                            MediaFormat.KEY_SAMPLE_RATE,
-                            originalSampleRate
-                        ).coerceAtLeast(1)
-                        channelCount = outputFormat.intOrDefault(
-                            MediaFormat.KEY_CHANNEL_COUNT,
-                            channelCount
-                        ).coerceAtLeast(1)
-                        pcmEncoding = if (outputFormat.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
-                            outputFormat.getInteger(MediaFormat.KEY_PCM_ENCODING)
-                        } else {
-                            AudioFormat.ENCODING_PCM_16BIT
-                        }
-                        if (outRate != originalSampleRate) {
-                            originalSampleRate = outRate
-                            decimationStep = decimationStepFor(outRate)
-                            effectiveSampleRate = (outRate / decimationStep).coerceAtLeast(1)
-                            maxOutputSamples = maxSamplesFor(effectiveSampleRate)
-                            accumulator.ensureCapacity(maxOutputSamples)
-                            downsampler.configure(decimationStep, maxOutputSamples)
-                        }
-                        progressed = true
-                    }
-
-                    outputIndex >= 0 -> {
-                        val outputBuffer = codec.getOutputBuffer(outputIndex)
-                        if (outputBuffer != null && bufferInfo.size > 0) {
-                            val offset = bufferInfo.offset.coerceAtLeast(0)
-                            val size = bufferInfo.size.coerceAtLeast(0)
-                            val limit = (offset + size).coerceAtMost(outputBuffer.capacity())
-                            if (limit > offset) {
-                                outputBuffer.position(offset)
-                                outputBuffer.limit(limit)
-                                appendPcm(
-                                    buffer = outputBuffer,
-                                    encoding = pcmEncoding,
-                                    channels = channelCount,
-                                    downsampler = downsampler
-                                )
-                            }
-                        }
-                        codec.releaseOutputBuffer(outputIndex, false)
-                        if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                            outputDone = true
-                        }
-                        progressed = true
-                    }
-
-                    outputIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> {
-                        // Keep draining; handled by the idle loop guard below.
-                    }
-                }
-
-                if (accumulator.size >= maxOutputSamples) break
-
-                if (progressed) {
-                    idleLoops = 0
+                val decodedWindowMs =
+                    full.samples.size.toLong() * 1000L / ctx.effectiveSampleRate
+                val reportedDurationMs = if (knownDurationMs > 0L) {
+                    knownDurationMs
                 } else {
-                    idleLoops++
-                    if (inputDone && idleLoops >= MAX_IDLE_LOOPS) {
-                        outputDone = true
-                    } else if (!inputDone && idleLoops >= MAX_IDLE_LOOPS) {
-                        // Extractor/codec stopped making progress; bail out safely.
-                        break
-                    }
+                    decodedWindowMs
                 }
+                return DecodedMonoPcm(
+                    samples = full.samples,
+                    sampleRate = ctx.effectiveSampleRate,
+                    durationMs = reportedDurationMs
+                )
             }
 
-            if (accumulator.size == 0) {
+            val intro = runCatching {
+                decodeWindow(
+                    extractor = extractor,
+                    codec = activeCodec,
+                    ctx = ctx,
+                    seekUs = 0L,
+                    maxWindowMs = INTRO_WINDOW_MS,
+                    keepTailOnly = false,
+                    startedNanos = startedNanos
+                )
+            }.getOrNull()
+
+            val body = runCatching {
+                decodeWindow(
+                    extractor = extractor,
+                    codec = activeCodec,
+                    ctx = ctx,
+                    seekUs = (knownDurationUs * SEEK_FRACTION_NUMERATOR) /
+                        SEEK_FRACTION_DENOMINATOR,
+                    maxWindowMs = BODY_WINDOW_MS,
+                    keepTailOnly = false,
+                    startedNanos = startedNanos
+                )
+            }.getOrNull()
+
+            val outro = runCatching {
+                decodeWindow(
+                    extractor = extractor,
+                    codec = activeCodec,
+                    ctx = ctx,
+                    seekUs = (knownDurationUs - OUTRO_WINDOW_MS * 1000L).coerceAtLeast(0L),
+                    maxWindowMs = OUTRO_WINDOW_MS,
+                    keepTailOnly = true,
+                    startedNanos = startedNanos
+                )
+            }.getOrNull()
+
+            val bodySamples = body?.samples?.takeIf { it.isNotEmpty() }
+                ?: intro?.samples?.takeIf { it.isNotEmpty() }
+            if (bodySamples == null) {
                 Timber.tag(TAG).w("Decoder produced no PCM samples for %s", uriOrPath)
                 return null
             }
-            val samples = accumulator.toArray()
-            val decodedWindowMs = (samples.size.toLong() * 1000L / effectiveSampleRate)
-                .coerceAtMost(ANALYSIS_WINDOW_MS)
-            val reportedDurationMs = if (knownDurationMs > 0L) {
-                knownDurationMs
-            } else {
-                decodedWindowMs
-            }
+
+            val outroSamples = outro?.samples
+            val outroDurMs = (outroSamples?.size?.toLong() ?: 0L) * 1000L /
+                ctx.effectiveSampleRate
+            val anchoredOutroStartMs = (knownDurationMs - outroDurMs).coerceAtLeast(0L)
+            val introStartMs = intro?.firstPtsMs?.coerceIn(0L, 2_000L) ?: 0L
+
             return DecodedMonoPcm(
-                samples = samples,
-                sampleRate = effectiveSampleRate,
-                durationMs = reportedDurationMs
+                samples = bodySamples,
+                sampleRate = ctx.effectiveSampleRate,
+                durationMs = knownDurationMs,
+                introSamples = intro?.samples,
+                introStartMs = introStartMs,
+                outroSamples = outroSamples,
+                outroStartMs = anchoredOutroStartMs
             )
         } catch (t: Throwable) {
             Timber.tag(TAG).e(t, "PCM decode failed for %s", uriOrPath)
@@ -245,6 +188,188 @@ class AndroidPcmDecoder @Inject constructor(
             }
             runCatching { extractor.release() }
         }
+    }
+
+    private data class DecoderContext(
+        var originalSampleRate: Int,
+        var channelCount: Int,
+        var pcmEncoding: Int,
+        var decimationStep: Int,
+        var effectiveSampleRate: Int
+    )
+
+    private data class SliceResult(
+        val samples: FloatArray,
+        val firstPtsMs: Long,
+        val lastPtsMs: Long
+    )
+
+    private fun decodeWindow(
+        extractor: MediaExtractor,
+        codec: MediaCodec,
+        ctx: DecoderContext,
+        seekUs: Long?,
+        maxWindowMs: Long,
+        keepTailOnly: Boolean,
+        startedNanos: Long
+    ): SliceResult? {
+        if (seekUs != null) {
+            extractor.seekTo(seekUs.coerceAtLeast(0L), MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+            codec.flush()
+        }
+
+        val decodeCapMs = if (keepTailOnly) OUTRO_DECODE_CAP_MS else maxWindowMs
+        var maxOutputSamples = maxSamplesFor(ctx.effectiveSampleRate, decodeCapMs)
+        val accumulator = FloatAccumulator(maxOutputSamples)
+        val downsampler = PcmDownsampler(ctx.decimationStep, accumulator, maxOutputSamples)
+        val bufferInfo = MediaCodec.BufferInfo()
+
+        var inputDone = false
+        var outputDone = false
+        var idleLoops = 0
+        var firstSamplePtsUs = -1L
+        var lastSamplePtsUs = -1L
+
+        while (!outputDone && accumulator.size < maxOutputSamples) {
+            if (System.nanoTime() - startedNanos > WALL_CLOCK_CAP_NS) {
+                Timber.tag(TAG).w("Decode wall-clock cap reached")
+                break
+            }
+
+            var progressed = false
+
+            if (!inputDone) {
+                val inputIndex = codec.dequeueInputBuffer(DEQUEUE_TIMEOUT_US)
+                if (inputIndex >= 0) {
+                    val inputBuffer = codec.getInputBuffer(inputIndex)
+                    if (inputBuffer == null) {
+                        codec.queueInputBuffer(
+                            inputIndex,
+                            0,
+                            0,
+                            0L,
+                            MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                        )
+                        inputDone = true
+                    } else {
+                        inputBuffer.clear()
+                        val sampleSize = extractor.readSampleData(inputBuffer, 0)
+                        if (sampleSize < 0) {
+                            codec.queueInputBuffer(
+                                inputIndex,
+                                0,
+                                0,
+                                0L,
+                                MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                            )
+                            inputDone = true
+                        } else {
+                            val presentationTimeUs = extractor.sampleTime.coerceAtLeast(0L)
+                            codec.queueInputBuffer(
+                                inputIndex,
+                                0,
+                                sampleSize,
+                                presentationTimeUs,
+                                0
+                            )
+                            extractor.advance()
+                        }
+                    }
+                    progressed = true
+                }
+            }
+
+            val outputIndex = codec.dequeueOutputBuffer(bufferInfo, DEQUEUE_TIMEOUT_US)
+            when {
+                outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                    val outputFormat = codec.outputFormat
+                    val outRate = outputFormat.intOrDefault(
+                        MediaFormat.KEY_SAMPLE_RATE,
+                        ctx.originalSampleRate
+                    ).coerceAtLeast(1)
+                    ctx.channelCount = outputFormat.intOrDefault(
+                        MediaFormat.KEY_CHANNEL_COUNT,
+                        ctx.channelCount
+                    ).coerceAtLeast(1)
+                    ctx.pcmEncoding = if (outputFormat.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                        outputFormat.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                    } else {
+                        AudioFormat.ENCODING_PCM_16BIT
+                    }
+                    if (outRate != ctx.originalSampleRate) {
+                        ctx.originalSampleRate = outRate
+                        ctx.decimationStep = decimationStepFor(outRate)
+                        ctx.effectiveSampleRate = (outRate / ctx.decimationStep).coerceAtLeast(1)
+                        maxOutputSamples = maxSamplesFor(ctx.effectiveSampleRate, decodeCapMs)
+                        accumulator.ensureCapacity(maxOutputSamples)
+                        downsampler.configure(ctx.decimationStep, maxOutputSamples)
+                    }
+                    progressed = true
+                }
+
+                outputIndex >= 0 -> {
+                    val outputBuffer = codec.getOutputBuffer(outputIndex)
+                    if (outputBuffer != null && bufferInfo.size > 0) {
+                        if (firstSamplePtsUs < 0L && bufferInfo.presentationTimeUs >= 0L) {
+                            firstSamplePtsUs = bufferInfo.presentationTimeUs
+                        }
+                        lastSamplePtsUs = bufferInfo.presentationTimeUs
+                        val offset = bufferInfo.offset.coerceAtLeast(0)
+                        val size = bufferInfo.size.coerceAtLeast(0)
+                        val limit = (offset + size).coerceAtMost(outputBuffer.capacity())
+                        if (limit > offset) {
+                            outputBuffer.position(offset)
+                            outputBuffer.limit(limit)
+                            appendPcm(
+                                buffer = outputBuffer,
+                                encoding = ctx.pcmEncoding,
+                                channels = ctx.channelCount,
+                                downsampler = downsampler
+                            )
+                        }
+                    }
+                    codec.releaseOutputBuffer(outputIndex, false)
+                    if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                        outputDone = true
+                    }
+                    progressed = true
+                }
+
+                outputIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> {
+                    // Keep draining; handled by the idle loop guard below.
+                }
+            }
+
+            if (accumulator.size >= maxOutputSamples) break
+
+            if (progressed) {
+                idleLoops = 0
+            } else {
+                idleLoops++
+                if (inputDone && idleLoops >= MAX_IDLE_LOOPS) {
+                    outputDone = true
+                } else if (!inputDone && idleLoops >= MAX_IDLE_LOOPS) {
+                    // Extractor/codec stopped making progress; bail out safely.
+                    break
+                }
+            }
+        }
+
+        if (accumulator.size == 0) return null
+        var samples = accumulator.toArray()
+        if (keepTailOnly) {
+            val keepCount = maxSamplesFor(ctx.effectiveSampleRate, maxWindowMs)
+            if (samples.size > keepCount) {
+                samples = samples.copyOfRange(samples.size - keepCount, samples.size)
+            }
+        }
+        val firstPtsMs = if (firstSamplePtsUs >= 0L) firstSamplePtsUs / 1000L else 0L
+        val lastPtsMs = if (lastSamplePtsUs >= 0L) lastSamplePtsUs / 1000L else 0L
+        return SliceResult(
+            samples = samples,
+            firstPtsMs = firstPtsMs,
+            lastPtsMs = lastPtsMs
+        )
     }
 
     private fun openExtractor(extractor: MediaExtractor, uriOrPath: String): Boolean {
@@ -353,9 +478,9 @@ class AndroidPcmDecoder @Inject constructor(
     private fun decimationStepFor(sampleRate: Int): Int =
         maxOf(1, sampleRate.coerceAtLeast(1) / TARGET_ANALYSIS_SAMPLE_RATE)
 
-    private fun maxSamplesFor(effectiveSampleRate: Int): Int {
+    private fun maxSamplesFor(effectiveSampleRate: Int, windowMs: Long): Int {
         val rate = effectiveSampleRate.coerceAtLeast(1)
-        return ((ANALYSIS_WINDOW_MS * rate) / 1000L).coerceAtLeast(1L).toInt()
+        return ((windowMs.coerceAtLeast(1L) * rate) / 1000L).coerceAtLeast(1L).toInt()
     }
 
     private fun MediaFormat.intOrDefault(key: String, default: Int): Int {
@@ -438,11 +563,15 @@ class AndroidPcmDecoder @Inject constructor(
         const val TAG = "AndroidPcmDecoder"
         const val TARGET_ANALYSIS_SAMPLE_RATE = 11_025
         const val DEFAULT_SAMPLE_RATE = 44_100
-        const val ANALYSIS_WINDOW_MS = 22L * 1000L
-        const val SHORT_TRACK_MAX_DURATION_US = 25_000_000L
+        const val SHORT_TRACK_MAX_DURATION_US = 45_000_000L
+        const val SHORT_TRACK_WINDOW_MS = 45_000L
+        const val INTRO_WINDOW_MS = 20_000L
+        const val BODY_WINDOW_MS = 18_000L
+        const val OUTRO_WINDOW_MS = 28_000L
+        const val OUTRO_DECODE_CAP_MS = 40_000L
         const val SEEK_FRACTION_NUMERATOR = 42L
         const val SEEK_FRACTION_DENOMINATOR = 100L
-        const val WALL_CLOCK_CAP_NS = 6_000_000_000L
+        const val WALL_CLOCK_CAP_NS = 8_000_000_000L
         const val DEQUEUE_TIMEOUT_US = 10_000L
         const val MAX_IDLE_LOOPS = 500
     }

@@ -27,7 +27,11 @@ object DjModule {
             DjDatabase::class.java,
             DjDatabase.DB_NAME
         )
-            .addMigrations(DjDatabase.MIGRATION_1_2, DjDatabase.MIGRATION_2_3)
+            .addMigrations(
+                DjDatabase.MIGRATION_1_2,
+                DjDatabase.MIGRATION_2_3,
+                DjDatabase.MIGRATION_3_4
+            )
             .build()
     }
 

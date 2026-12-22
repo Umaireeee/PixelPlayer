@@ -29,7 +29,15 @@ data class TrackAnalysisEntity(
     @ColumnInfo(defaultValue = "-1.0")
     val punch: Float = MISSING_TEXTURE_VALUE,
     @ColumnInfo(defaultValue = "1")
-    val analysisVersion: Int = LEGACY_ANALYSIS_VERSION
+    val analysisVersion: Int = LEGACY_ANALYSIS_VERSION,
+    @ColumnInfo(defaultValue = "0")
+    val audioStartMs: Long = 0L,
+    @ColumnInfo(defaultValue = "0")
+    val audioEndMs: Long = 0L,
+    @ColumnInfo(defaultValue = "-1")
+    val introBeatPhaseMs: Long = -1L,
+    @ColumnInfo(defaultValue = "-1")
+    val outroBeatPhaseMs: Long = -1L
 ) {
     /** True when this row predates the vibe feature pass or lacks brightness/punch values. */
     val needsVibeReanalysis: Boolean
@@ -50,7 +58,11 @@ data class TrackAnalysisEntity(
         waveformPeaks = parseWaveformPeaks(waveformPeaksCsv),
         brightness = normalizeTexture(brightness),
         punch = normalizeTexture(punch),
-        analysisVersion = analysisVersion
+        analysisVersion = analysisVersion,
+        audioStartMs = audioStartMs.coerceAtLeast(0L),
+        audioEndMs = audioEndMs.coerceAtLeast(0L),
+        introBeatPhaseMs = introBeatPhaseMs,
+        outroBeatPhaseMs = outroBeatPhaseMs
     )
 
     companion object {

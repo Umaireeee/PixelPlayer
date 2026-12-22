@@ -248,6 +248,18 @@ class TrackAnalysisWorker(
         private const val PROGRESS_THROTTLE_MS = 400L
         private const val TAG = "TrackAnalysisWorker"
 
+        fun enqueueIfIdle(workManager: WorkManager) {
+            val request = OneTimeWorkRequestBuilder<TrackAnalysisWorker>()
+                .setInputData(workDataOf(KEY_SONG_IDS to ""))
+                .setConstraints(Constraints.NONE)
+                .build()
+            workManager.enqueueUniqueWork(
+                UNIQUE_WORK_NAME,
+                ExistingWorkPolicy.KEEP,
+                request
+            )
+        }
+
         fun enqueue(workManager: WorkManager, requestedSongIds: Collection<String> = emptyList()) {
             val encodedIds = encodeSongIds(requestedSongIds)
             val request = OneTimeWorkRequestBuilder<TrackAnalysisWorker>()
