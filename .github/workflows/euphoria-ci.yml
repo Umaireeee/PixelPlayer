@@ -27,10 +27,10 @@ jobs:
         if: failure()
         run: grep -rn "<failure" -A 10 app/build/test-results/testDebugUnitTest/ || true
       - name: Build Debug APK
-        if: ${{ inputs.build_apk == true }}
+        if: ${{ inputs.build_apk == true || contains(github.event.head_commit.message, '[apk]') }}
         run: ./gradlew :app:assembleDebug -Ppixelplayer.enableAbiSplits=false --console=plain
       - name: Upload Debug APK
-        if: ${{ inputs.build_apk == true }}
+        if: ${{ inputs.build_apk == true || contains(github.event.head_commit.message, '[apk]') }}
         uses: actions/upload-artifact@v4
         with:
           name: euphoria-debug-apk
