@@ -46,7 +46,10 @@ data class TrackAudioProfile(
     val introEndMs: Long,
     val outroStartMs: Long,
     val peakDropMs: Long,
-    val waveformPeaks: List<Float> = emptyList()
+    val waveformPeaks: List<Float> = emptyList(),
+    val artist: String = "",
+    val title: String = "",
+    val filePath: String = ""
 )
 
 data class SmartReorderConfig(

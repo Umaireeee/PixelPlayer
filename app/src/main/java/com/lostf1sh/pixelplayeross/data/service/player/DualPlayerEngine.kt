@@ -215,12 +215,14 @@ internal fun shouldEnableAudioOffloadForMode(
     audioOffloadAvailableForSession: Boolean,
     audioOutputMode: AudioOutputMode,
     audioEffectsEnabled: Boolean,
-    bluetoothAudioOutputActive: Boolean = false
+    bluetoothAudioOutputActive: Boolean = false,
+    externalAudioEffectsActive: Boolean = false
 ): Boolean {
     return audioOffloadAvailableForSession &&
         audioOutputMode == AudioOutputMode.SYSTEM_DEFAULT &&
         !audioEffectsEnabled &&
-        !bluetoothAudioOutputActive
+        !bluetoothAudioOutputActive &&
+        !externalAudioEffectsActive
 }
 
 internal fun isBluetoothAudioDeviceType(deviceType: Int): Boolean {
@@ -528,9 +530,14 @@ class DualPlayerEngine @Inject constructor(
         get() = shouldEnableAudioOffloadForMode(
             audioOffloadEnabled,
             audioOutputMode,
-            // Skip silence and session effects (rhythm haptics) both need decoded PCM.
-            equalizerManager.settings.value.anyEnabled || skipSilenceEnabled || rhythmHapticsActive,
-            bluetoothAudioOutputActive
+            // Skip silence, session effects (rhythm haptics) and third-party effects announced
+            // through the audio-effect-session broadcast all need decoded PCM.
+            equalizerManager.settings.value.anyEnabled ||
+                skipSilenceEnabled ||
+                rhythmHapticsActive ||
+                externalAudioEffectsActive,
+            bluetoothAudioOutputActive,
+            externalAudioEffectsActive
         )
 
     /** Media3 silence skipping, applied to every player the engine builds. */
@@ -540,6 +547,14 @@ class DualPlayerEngine @Inject constructor(
     /** A HapticGenerator is attached to the shared session; it only sees PCM playback. */
     @Volatile
     private var rhythmHapticsActive = false
+
+    /**
+     * The shared audio session is advertised to external effect apps (Wavelet, V4A, ...).
+     * Offloaded audio bypasses the system effect chain, so keep the PCM path while such a
+     * session is open.
+     */
+    @Volatile
+    private var externalAudioEffectsActive = false
     private var audioEffectsOffloadJob: Job? = null
     private val transitionRunTracker = TransitionRunTracker()
     private var transitionJob: Job? = null
@@ -1858,6 +1873,18 @@ class DualPlayerEngine @Inject constructor(
         refreshAudioOffloadPreferences()
     }
 
+    /**
+     * Owned by MusicService: the shared session is open for external effect apps. Android does
+     * not expose whether a third-party effect actually attached, so keep offload off while the
+     * session is advertised rather than risk bypassing the system effect chain.
+     */
+    fun setExternalAudioEffectsActive(active: Boolean) {
+        if (externalAudioEffectsActive == active) return
+        externalAudioEffectsActive = active
+        if (!::playerA.isInitialized) return
+        refreshAudioOffloadPreferences()
+    }
+
     private fun refreshAudioOffloadPreferences() {
         if (!audioOffloadEnabledForCurrentMode) cancelAudioOffloadFallback()
         applyAudioOffloadPreferences(playerA)
@@ -2431,6 +2458,7 @@ class DualPlayerEngine @Inject constructor(
         unregisterBluetoothOffloadMonitor()
         preResolutionJob?.cancel()
         cancelAudioOffloadFallback()
+        externalAudioEffectsActive = false
         scope.coroutineContext[Job]?.cancel()
         abandonAudioFocus()
         if (::playerA.isInitialized) {

@@ -12,13 +12,13 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import javax.inject.Inject
 import javax.inject.Singleton
-import kotlin.math.ceil
 import timber.log.Timber
 
 /**
  * PCM captured from a single local track, already downmixed to mono and decimated to ~11025 Hz.
- * For long tracks this holds a capped 35-second analysis window starting around 20% into the
- * track; [durationMs] still reports the full track duration when it is known.
+ * For long tracks this holds a capped 18-second analysis window starting around 35% into the
+ * track; [sampleRate] is always the exact post-decimation rate and [durationMs] still reports
+ * the full track duration when it is known.
  */
 data class DecodedMonoPcm(
     val samples: FloatArray,
@@ -59,7 +59,9 @@ class AndroidPcmDecoder @Inject constructor(
 
             val knownDurationUs = inputFormat.longOrDefault(MediaFormat.KEY_DURATION, 0L)
             val knownDurationMs = if (knownDurationUs > 0L) knownDurationUs / 1000L else 0L
-            if (knownDurationUs > 0L) {
+            // One seek at most: long tracks decode a single mid-track analysis slice, while
+            // short tracks decode from the start so their intro is captured accurately.
+            if (knownDurationUs > SHORT_TRACK_MAX_DURATION_US) {
                 val seekUs = (knownDurationUs * SEEK_FRACTION_NUMERATOR) /
                     SEEK_FRACTION_DENOMINATOR
                 runCatching {
@@ -67,7 +69,7 @@ class AndroidPcmDecoder @Inject constructor(
                 }
             }
 
-            var sourceSampleRate = inputFormat.intOrDefault(
+            var originalSampleRate = inputFormat.intOrDefault(
                 MediaFormat.KEY_SAMPLE_RATE,
                 DEFAULT_SAMPLE_RATE
             ).coerceAtLeast(1)
@@ -76,18 +78,18 @@ class AndroidPcmDecoder @Inject constructor(
                 1
             ).coerceAtLeast(1)
 
-            var decimationFactor = ceil(sourceSampleRate.toDouble() / MAX_OUTPUT_SAMPLE_RATE)
-                .toInt()
-                .coerceAtLeast(1)
-            var outputSampleRate = (sourceSampleRate / decimationFactor).coerceAtLeast(1)
-            var maxOutputSamples = maxSamplesFor(outputSampleRate)
+            // Integer step (not ceil) so 48 kHz decimates by exactly 4 to 12000 Hz, and the
+            // analyzer always receives the true post-decimation sample rate.
+            var decimationStep = decimationStepFor(originalSampleRate)
+            var effectiveSampleRate = (originalSampleRate / decimationStep).coerceAtLeast(1)
+            var maxOutputSamples = maxSamplesFor(effectiveSampleRate)
 
             codec = MediaCodec.createDecoderByType(mime)
             codec.configure(inputFormat, null, null, 0)
             codec.start()
 
             val accumulator = FloatAccumulator(maxOutputSamples)
-            val downsampler = PcmDownsampler(decimationFactor, accumulator, maxOutputSamples)
+            val downsampler = PcmDownsampler(decimationStep, accumulator, maxOutputSamples)
             val bufferInfo = MediaCodec.BufferInfo()
 
             var inputDone = false
@@ -150,7 +152,7 @@ class AndroidPcmDecoder @Inject constructor(
                         val outputFormat = codec.outputFormat
                         val outRate = outputFormat.intOrDefault(
                             MediaFormat.KEY_SAMPLE_RATE,
-                            sourceSampleRate
+                            originalSampleRate
                         ).coerceAtLeast(1)
                         channelCount = outputFormat.intOrDefault(
                             MediaFormat.KEY_CHANNEL_COUNT,
@@ -161,15 +163,13 @@ class AndroidPcmDecoder @Inject constructor(
                         } else {
                             AudioFormat.ENCODING_PCM_16BIT
                         }
-                        if (outRate != sourceSampleRate) {
-                            sourceSampleRate = outRate
-                            decimationFactor = ceil(
-                                outRate.toDouble() / MAX_OUTPUT_SAMPLE_RATE
-                            ).toInt().coerceAtLeast(1)
-                            outputSampleRate = (outRate / decimationFactor).coerceAtLeast(1)
-                            maxOutputSamples = maxSamplesFor(outputSampleRate)
+                        if (outRate != originalSampleRate) {
+                            originalSampleRate = outRate
+                            decimationStep = decimationStepFor(outRate)
+                            effectiveSampleRate = (outRate / decimationStep).coerceAtLeast(1)
+                            maxOutputSamples = maxSamplesFor(effectiveSampleRate)
                             accumulator.ensureCapacity(maxOutputSamples)
-                            downsampler.configure(decimationFactor, maxOutputSamples)
+                            downsampler.configure(decimationStep, maxOutputSamples)
                         }
                         progressed = true
                     }
@@ -223,7 +223,7 @@ class AndroidPcmDecoder @Inject constructor(
                 return null
             }
             val samples = accumulator.toArray()
-            val decodedWindowMs = (samples.size.toLong() * 1000L / outputSampleRate)
+            val decodedWindowMs = (samples.size.toLong() * 1000L / effectiveSampleRate)
                 .coerceAtMost(ANALYSIS_WINDOW_MS)
             val reportedDurationMs = if (knownDurationMs > 0L) {
                 knownDurationMs
@@ -232,7 +232,7 @@ class AndroidPcmDecoder @Inject constructor(
             }
             return DecodedMonoPcm(
                 samples = samples,
-                sampleRate = outputSampleRate,
+                sampleRate = effectiveSampleRate,
                 durationMs = reportedDurationMs
             )
         } catch (t: Throwable) {
@@ -350,8 +350,11 @@ class AndroidPcmDecoder @Inject constructor(
         }
     }
 
-    private fun maxSamplesFor(outputSampleRate: Int): Int {
-        val rate = outputSampleRate.coerceAtLeast(1)
+    private fun decimationStepFor(sampleRate: Int): Int =
+        maxOf(1, sampleRate.coerceAtLeast(1) / TARGET_ANALYSIS_SAMPLE_RATE)
+
+    private fun maxSamplesFor(effectiveSampleRate: Int): Int {
+        val rate = effectiveSampleRate.coerceAtLeast(1)
         return ((ANALYSIS_WINDOW_MS * rate) / 1000L).coerceAtLeast(1L).toInt()
     }
 
@@ -365,12 +368,17 @@ class AndroidPcmDecoder @Inject constructor(
         return runCatching { getLong(key) }.getOrDefault(default)
     }
 
+    /**
+     * Box-averages every [decimationStep] consecutive mono samples into one output sample.
+     * Averaging (instead of picking/dropping samples) keeps high-frequency content from aliasing
+     * into the chroma/key and onset bands.
+     */
     private class PcmDownsampler(
-        initialFactor: Int,
+        initialStep: Int,
         private val accumulator: FloatAccumulator,
         initialMaxSamples: Int
     ) {
-        private var factor = initialFactor.coerceAtLeast(1)
+        private var step = initialStep.coerceAtLeast(1)
         private var maxSamples = initialMaxSamples.coerceAtLeast(1)
         private var counter = 0
         private var frameSum = 0f
@@ -378,10 +386,10 @@ class AndroidPcmDecoder @Inject constructor(
         val isFull: Boolean
             get() = accumulator.size >= maxSamples
 
-        fun configure(newFactor: Int, newMaxSamples: Int) {
-            val safeFactor = newFactor.coerceAtLeast(1)
-            if (safeFactor != factor) {
-                factor = safeFactor
+        fun configure(newStep: Int, newMaxSamples: Int) {
+            val safeStep = newStep.coerceAtLeast(1)
+            if (safeStep != step) {
+                step = safeStep
                 counter = 0
                 frameSum = 0f
             }
@@ -393,8 +401,8 @@ class AndroidPcmDecoder @Inject constructor(
             val safeSample = if (sample.isFinite()) sample else 0f
             frameSum += safeSample
             counter++
-            if (counter >= factor) {
-                accumulator.add(frameSum / factor)
+            if (counter >= step) {
+                accumulator.add(frameSum / step)
                 frameSum = 0f
                 counter = 0
             }
@@ -428,12 +436,13 @@ class AndroidPcmDecoder @Inject constructor(
 
     private companion object {
         const val TAG = "AndroidPcmDecoder"
-        const val MAX_OUTPUT_SAMPLE_RATE = 11_025
+        const val TARGET_ANALYSIS_SAMPLE_RATE = 11_025
         const val DEFAULT_SAMPLE_RATE = 44_100
-        const val ANALYSIS_WINDOW_MS = 35L * 1000L
-        const val SEEK_FRACTION_NUMERATOR = 20L
+        const val ANALYSIS_WINDOW_MS = 18L * 1000L
+        const val SHORT_TRACK_MAX_DURATION_US = 25_000_000L
+        const val SEEK_FRACTION_NUMERATOR = 35L
         const val SEEK_FRACTION_DENOMINATOR = 100L
-        const val WALL_CLOCK_CAP_NS = 10_000_000_000L
+        const val WALL_CLOCK_CAP_NS = 6_000_000_000L
         const val DEQUEUE_TIMEOUT_US = 10_000L
         const val MAX_IDLE_LOOPS = 500
     }

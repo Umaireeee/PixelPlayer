@@ -62,12 +62,59 @@ class DjAnalysisRepository @Inject constructor(
             .associate { entity -> entity.songId to entity.toDomainProfile() }
     }
 
+    /**
+     * Loads cached analyses in bounded batches so the background worker does not issue one
+     * Room query per song (and stays below SQLite's bind-parameter limit).
+     */
+    suspend fun getExistingAnalyses(songIds: Collection<String>): Map<String, TrackAnalysisEntity> {
+        if (songIds.isEmpty()) return emptyMap()
+        return songIds.distinct()
+            .chunked(SQLITE_IN_BATCH_SIZE)
+            .flatMap { batch -> trackAnalysisDao.getBySongIds(batch) }
+            .associateBy { it.songId }
+    }
+
     suspend fun analyzeSongNow(
         songId: String,
         uriOrPath: String,
         durationMs: Long
     ): TrackAudioProfile? = withContext(Dispatchers.Default) {
-        if (songId.isBlank() || uriOrPath.isBlank()) return@withContext null
+        val existing = trackAnalysisDao.getBySongId(songId)
+        val entity = analyzeSongEntityInternal(songId, uriOrPath, durationMs, existing)
+            ?: return@withContext null
+        trackAnalysisDao.upsert(entity)
+        entity.toDomainProfile()
+    }
+
+    /**
+     * Decodes and analyzes one track without writing it, so the worker can persist profiles in
+     * batches. [existing] is supplied by the worker's batched lookup to avoid an N+1 query.
+     */
+    suspend fun analyzeSongForBatch(
+        songId: String,
+        uriOrPath: String,
+        durationMs: Long,
+        existing: TrackAnalysisEntity?
+    ): TrackAnalysisEntity? = withContext(Dispatchers.Default) {
+        analyzeSongEntityInternal(songId, uriOrPath, durationMs, existing)
+    }
+
+    suspend fun upsertAnalyses(entities: List<TrackAnalysisEntity>) {
+        if (entities.isEmpty()) return
+        withContext(Dispatchers.IO) {
+            entities.chunked(SQLITE_UPSERT_BATCH_SIZE).forEach { batch ->
+                trackAnalysisDao.upsertAll(batch)
+            }
+        }
+    }
+
+    private fun analyzeSongEntityInternal(
+        songId: String,
+        uriOrPath: String,
+        durationMs: Long,
+        existing: TrackAnalysisEntity?
+    ): TrackAnalysisEntity? {
+        if (songId.isBlank() || uriOrPath.isBlank()) return null
         val decoded = pcmDecoder.decode(uriOrPath)
         if (decoded == null) {
             Timber.tag(TAG).w(
@@ -75,7 +122,7 @@ class DjAnalysisRepository @Inject constructor(
                 songId,
                 uriOrPath
             )
-            return@withContext null
+            return null
         }
         val effectiveDurationMs = if (durationMs > 0L) durationMs else decoded.durationMs
         val analysis = pcmTrackAnalyzer.analyze(
@@ -84,9 +131,8 @@ class DjAnalysisRepository @Inject constructor(
             durationMs = effectiveDurationMs
         )
 
-        val existing = trackAnalysisDao.getBySongId(songId)
         val preserveOverride = existing?.isUserOverridden == true
-        val entity = TrackAnalysisEntity(
+        return TrackAnalysisEntity(
             songId = songId,
             fileHash = computeFileHash(durationMs, uriOrPath),
             bpm = if (preserveOverride) existing?.bpm ?: analysis.bpm else analysis.bpm,
@@ -105,8 +151,6 @@ class DjAnalysisRepository @Inject constructor(
             analyzedAtMs = System.currentTimeMillis(),
             isUserOverridden = preserveOverride
         )
-        trackAnalysisDao.upsert(entity)
-        entity.toDomainProfile()
     }
 
     fun triggerBackgroundScan(songIds: Collection<String> = emptyList()) {
@@ -252,6 +296,8 @@ class DjAnalysisRepository @Inject constructor(
 
     private companion object {
         const val DEFAULT_LUFS = -14f
+        const val SQLITE_IN_BATCH_SIZE = 500
+        const val SQLITE_UPSERT_BATCH_SIZE = 100
         const val TAG = "DjAnalysisRepository"
     }
 }

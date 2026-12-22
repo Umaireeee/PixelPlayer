@@ -13,6 +13,68 @@ data class ReorderedResult(
 object SmartReorderEngine {
 
     private const val MAX_REFINEMENT_ITERATIONS = 200
+    private const val LARGE_LIBRARY_THRESHOLD = 150
+    private const val LARGE_BPM_JUMP_THRESHOLD = 12f
+    private const val LARGE_BPM_JUMP_PENALTY = 0.75f
+    private const val LARGE_BPM_JUMP_PENALTY_SLOPE = 0.25f
+    private const val HALF_DOUBLE_TIME_PENALTY = 0.45f
+    private const val SMALL_ENERGY_DIFF = 0.08f
+    private const val SMALL_LUFS_DIFF = 1.5f
+    private const val CANDIDATE_WINDOW_SIZE = 32
+    private const val BOUNDED_SWAP_WINDOW = 8
+    private const val BOUNDED_REFINEMENT_PASSES = 2
+
+    /**
+     * Read-only display fallback: when the artist tag is blank or a placeholder, derive
+     * "Artist" and "Title" from an "Artist - Title" filename without changing stored metadata.
+     */
+    fun parseArtistTitleFromFileName(filePath: String): Pair<String, String>? {
+        if (filePath.isBlank()) return null
+        val baseName = filePath
+            .substringAfterLast('/')
+            .substringAfterLast('\\')
+            .substringBeforeLast('.')
+            .trim()
+        if (baseName.isBlank()) return null
+        val separator = baseName.indexOf(" - ")
+        if (separator <= 0) return null
+        val artist = baseName.substring(0, separator).trim()
+        val title = baseName.substring(separator + 3).trim()
+        if (artist.isEmpty() || title.isEmpty()) return null
+        return artist to title
+    }
+
+    fun resolvedDisplayArtist(track: TrackAudioProfile): String {
+        val rawArtist = track.artist.trim()
+        if (!isUnknownArtistPlaceholder(rawArtist)) return rawArtist
+        return parseArtistTitleFromFileName(track.filePath)?.first ?: rawArtist
+    }
+
+    fun resolvedDisplayTitle(track: TrackAudioProfile): String {
+        val rawTitle = track.title.trim()
+        if (!isUnknownTitlePlaceholder(rawTitle)) return rawTitle
+        return parseArtistTitleFromFileName(track.filePath)?.second ?: rawTitle
+    }
+
+    /** Read-only label used for display; falls back to the filename's "Artist - Title". */
+    fun displayLabel(track: TrackAudioProfile): String {
+        val parsed = parseArtistTitleFromFileName(track.filePath)
+        val rawArtist = track.artist.trim()
+        val rawTitle = track.title.trim()
+        val artist = resolvedDisplayArtist(track)
+        val title = if (isUnknownTitlePlaceholder(rawTitle) && parsed != null && isUnknownArtistPlaceholder(rawArtist)) {
+            parsed.second
+        } else {
+            resolvedDisplayTitle(track)
+        }
+        return when {
+            artist.isNotBlank() && title.isNotBlank() -> "$artist - $title"
+            artist.isNotBlank() -> artist
+            title.isNotBlank() -> title
+            parsed != null -> "${parsed.first} - ${parsed.second}"
+            else -> track.songId
+        }
+    }
 
     fun transitionCost(
         from: TrackAudioProfile,
@@ -37,9 +99,30 @@ object SmartReorderEngine {
         }
         val energyCost = energyDelta.coerceIn(0f, 1f)
 
+        val rawBpmDelta = rawBpmDelta(from.bpm, to.bpm)
+        val largeJumpPenalty = if (rawBpmDelta != null && rawBpmDelta > LARGE_BPM_JUMP_THRESHOLD) {
+            LARGE_BPM_JUMP_PENALTY + LARGE_BPM_JUMP_PENALTY_SLOPE *
+                ((rawBpmDelta - LARGE_BPM_JUMP_THRESHOLD) / LARGE_BPM_JUMP_THRESHOLD)
+                    .coerceIn(0f, 1f)
+        } else {
+            0f
+        }
+        val energyDiff = abs(fromEnergy - toEnergy)
+        val lufsDiff = abs(sanitizeLufs(from.lufs) - sanitizeLufs(to.lufs))
+        val halfDoublePenalty = if (
+            isHalfDoubleTimeTransition(from.bpm, to.bpm) &&
+            !(energyDiff <= SMALL_ENERGY_DIFF && lufsDiff <= SMALL_LUFS_DIFF)
+        ) {
+            HALF_DOUBLE_TIME_PENALTY
+        } else {
+            0f
+        }
+
         val cost = config.bpmWeight * bpmCost +
             config.keyWeight * keyCost +
-            config.energyWeight * energyCost
+            config.energyWeight * energyCost +
+            largeJumpPenalty +
+            halfDoublePenalty
         return if (cost.isFinite()) cost.coerceAtLeast(0f) else 0.5f
     }
 
@@ -76,6 +159,7 @@ object SmartReorderEngine {
         config: SmartReorderConfig,
         anchorFirstTrack: Boolean
     ): List<TrackAudioProfile> {
+        val bounded = tracks.size > LARGE_LIBRARY_THRESHOLD
         if (anchorFirstTrack) {
             val first = tracks.first()
             val rest = tracks.drop(1)
@@ -84,7 +168,8 @@ object SmartReorderEngine {
             val orderedAnalyzed = orderAnalyzed(
                 analyzed = analyzedRest,
                 config = config,
-                pinnedFirst = first
+                pinnedFirst = first,
+                bounded = bounded
             )
             return orderedAnalyzed + unanalyzedRest
         }
@@ -94,7 +179,8 @@ object SmartReorderEngine {
         val orderedAnalyzed = orderAnalyzed(
             analyzed = analyzed,
             config = config,
-            pinnedFirst = null
+            pinnedFirst = null,
+            bounded = bounded
         )
         return orderedAnalyzed + unanalyzed
     }
@@ -102,7 +188,8 @@ object SmartReorderEngine {
     private fun orderAnalyzed(
         analyzed: List<TrackAudioProfile>,
         config: SmartReorderConfig,
-        pinnedFirst: TrackAudioProfile?
+        pinnedFirst: TrackAudioProfile?,
+        bounded: Boolean
     ): List<TrackAudioProfile> {
         if (analyzed.isEmpty()) {
             return if (pinnedFirst != null) listOf(pinnedFirst) else emptyList()
@@ -118,42 +205,46 @@ object SmartReorderEngine {
         if (pinnedFirst != null) {
             return when (config.flowMode) {
                 FlowMode.SMOOTH -> {
-                    val greedy = greedyOrder(
+                    val greedy = greedy(
                         first = pinnedFirst,
                         candidates = analyzed,
                         config = config,
-                        targetProvider = null
+                        targetProvider = null,
+                        bounded = bounded
                     )
-                    refineWithSwaps(greedy, config, fixedPrefix = 1)
+                    refine(greedy, config, fixedPrefix = 1, bounded = bounded)
                 }
 
                 FlowMode.BUILD -> {
                     val curve = linearTargetProvider(0.2f, 0.95f)
-                    greedyOrder(
+                    greedy(
                         first = pinnedFirst,
                         candidates = analyzed,
                         config = config,
-                        targetProvider = curve
+                        targetProvider = curve,
+                        bounded = bounded
                     )
                 }
 
                 FlowMode.WIND_DOWN -> {
                     val curve = linearTargetProvider(0.95f, 0.15f)
-                    greedyOrder(
+                    greedy(
                         first = pinnedFirst,
                         candidates = analyzed,
                         config = config,
-                        targetProvider = curve
+                        targetProvider = curve,
+                        bounded = bounded
                     )
                 }
 
                 FlowMode.WAVE_ARC -> {
                     val curve = waveArcTargetProvider()
-                    greedyOrder(
+                    greedy(
                         first = pinnedFirst,
                         candidates = analyzed,
                         config = config,
-                        targetProvider = curve
+                        targetProvider = curve,
+                        bounded = bounded
                     )
                 }
             }
@@ -162,34 +253,37 @@ object SmartReorderEngine {
         return when (config.flowMode) {
             FlowMode.SMOOTH -> {
                 val start = medianEnergyTrack(analyzed)
-                val greedy = greedyOrder(
+                val greedy = greedy(
                     first = start,
                     candidates = analyzed.filterNot { it === start },
                     config = config,
-                    targetProvider = null
+                    targetProvider = null,
+                    bounded = bounded
                 )
-                refineWithSwaps(greedy, config, fixedPrefix = 0)
+                refine(greedy, config, fixedPrefix = 0, bounded = bounded)
             }
 
             FlowMode.BUILD -> {
                 val start = lowestEnergyTrack(analyzed)
                 val curve = linearTargetProvider(0.2f, 0.95f)
-                greedyOrder(
+                greedy(
                     first = start,
                     candidates = analyzed.filterNot { it === start },
                     config = config,
-                    targetProvider = curve
+                    targetProvider = curve,
+                    bounded = bounded
                 )
             }
 
             FlowMode.WIND_DOWN -> {
                 val start = highestEnergyTrack(analyzed)
                 val curve = linearTargetProvider(0.95f, 0.15f)
-                greedyOrder(
+                greedy(
                     first = start,
                     candidates = analyzed.filterNot { it === start },
                     config = config,
-                    targetProvider = curve
+                    targetProvider = curve,
+                    bounded = bounded
                 )
             }
 
@@ -197,13 +291,41 @@ object SmartReorderEngine {
                 val curve = waveArcTargetProvider()
                 val hookTarget = curve(0, analyzed.size)
                 val start = closestEnergyTrack(analyzed, hookTarget)
-                greedyOrder(
+                greedy(
                     first = start,
                     candidates = analyzed.filterNot { it === start },
                     config = config,
-                    targetProvider = curve
+                    targetProvider = curve,
+                    bounded = bounded
                 )
             }
+        }
+    }
+
+    private fun greedy(
+        first: TrackAudioProfile,
+        candidates: List<TrackAudioProfile>,
+        config: SmartReorderConfig,
+        targetProvider: ((position: Int, total: Int) -> Float)?,
+        bounded: Boolean
+    ): List<TrackAudioProfile> {
+        return if (bounded) {
+            greedyOrderBounded(first, candidates, config, targetProvider)
+        } else {
+            greedyOrder(first, candidates, config, targetProvider)
+        }
+    }
+
+    private fun refine(
+        ordered: List<TrackAudioProfile>,
+        config: SmartReorderConfig,
+        fixedPrefix: Int,
+        bounded: Boolean
+    ): List<TrackAudioProfile> {
+        return if (bounded) {
+            refineWithBoundedSwaps(ordered, config, fixedPrefix)
+        } else {
+            refineWithSwaps(ordered, config, fixedPrefix)
         }
     }
 
@@ -239,6 +361,129 @@ object SmartReorderEngine {
         }
 
         return result
+    }
+
+    /**
+     * Bounded greedy search for large libraries: each step considers candidates nearest the
+     * current track in BPM and nearest the target/current energy instead of all remaining tracks.
+     */
+    private fun greedyOrderBounded(
+        first: TrackAudioProfile,
+        candidates: List<TrackAudioProfile>,
+        config: SmartReorderConfig,
+        targetProvider: ((position: Int, total: Int) -> Float)?
+    ): List<TrackAudioProfile> {
+        val result = ArrayList<TrackAudioProfile>(candidates.size + 1)
+        result.add(first)
+        if (candidates.isEmpty()) return result
+
+        val count = candidates.size
+        val byBpm = (0 until count).sortedWith(
+            compareBy<Int> { sanitizeBpm(candidates[it].bpm) }
+                .thenBy { candidates[it].songId }
+        )
+        val byEnergy = (0 until count).sortedWith(
+            compareBy<Int> { sanitizeEnergy(candidates[it].energy) }
+                .thenBy { candidates[it].songId }
+        )
+        val used = BooleanArray(count)
+        val seen = BooleanArray(count)
+        val selected = ArrayList<Int>(CANDIDATE_WINDOW_SIZE + CANDIDATE_WINDOW_SIZE / 2)
+        val total = count + 1
+        var last = first
+
+        for (position in 1 until total) {
+            val target = targetProvider?.invoke(position, total)
+            selected.clear()
+            val anchorBpm = sanitizeBpm(last.bpm)
+            val anchorEnergy = target?.let(::sanitizeEnergy) ?: sanitizeEnergy(last.energy)
+
+            collectNearest(
+                order = byBpm,
+                targetValue = anchorBpm,
+                used = used,
+                seen = seen,
+                selected = selected,
+                limit = CANDIDATE_WINDOW_SIZE / 2,
+                keyOf = { index -> sanitizeBpm(candidates[index].bpm) }
+            )
+            collectNearest(
+                order = byEnergy,
+                targetValue = anchorEnergy,
+                used = used,
+                seen = seen,
+                selected = selected,
+                limit = CANDIDATE_WINDOW_SIZE,
+                keyOf = { index -> sanitizeEnergy(candidates[index].energy) }
+            )
+
+            if (selected.isEmpty()) {
+                var fallback = 0
+                while (fallback < count && used[fallback]) fallback++
+                if (fallback < count) selected.add(fallback)
+            }
+            if (selected.isEmpty()) break
+
+            var bestIndex = selected[0]
+            var bestCost = Float.MAX_VALUE
+            for (index in selected) {
+                val candidate = candidates[index]
+                val cost = transitionCost(last, candidate, config, target)
+                val isBetter = cost < bestCost - EPSILON ||
+                    (abs(cost - bestCost) <= EPSILON &&
+                        candidate.songId < candidates[bestIndex].songId)
+                if (isBetter) {
+                    bestCost = cost
+                    bestIndex = index
+                }
+            }
+            for (index in selected) seen[index] = false
+            used[bestIndex] = true
+            last = candidates[bestIndex]
+            result.add(last)
+        }
+
+        return result
+    }
+
+    private inline fun collectNearest(
+        order: List<Int>,
+        targetValue: Float,
+        used: BooleanArray,
+        seen: BooleanArray,
+        selected: MutableList<Int>,
+        limit: Int,
+        keyOf: (Int) -> Float
+    ) {
+        var low = 0
+        var high = order.size
+        while (low < high) {
+            val mid = (low + high) ushr 1
+            if (keyOf(order[mid]) < targetValue) {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        var left = low - 1
+        var right = low
+        var added = 0
+        while (added < limit && (left >= 0 || right < order.size)) {
+            val pickLeft = when {
+                left < 0 -> false
+                right >= order.size -> true
+                else -> {
+                    val leftDelta = abs(keyOf(order[left]) - targetValue)
+                    val rightDelta = abs(keyOf(order[right]) - targetValue)
+                    leftDelta <= rightDelta
+                }
+            }
+            val index = if (pickLeft) order[left--] else order[right++]
+            if (used[index] || seen[index]) continue
+            seen[index] = true
+            selected.add(index)
+            added++
+        }
     }
 
     private fun refineWithSwaps(
@@ -280,6 +525,76 @@ object SmartReorderEngine {
         }
 
         return current
+    }
+
+    /**
+     * Bounded swap refinement for large libraries: only nearby swaps are evaluated and only
+     * the affected neighbor edges are re-scored, keeping refinement O(n * window).
+     */
+    private fun refineWithBoundedSwaps(
+        ordered: List<TrackAudioProfile>,
+        config: SmartReorderConfig,
+        fixedPrefix: Int
+    ): List<TrackAudioProfile> {
+        if (ordered.size <= fixedPrefix + 1) return ordered
+        val current = ordered.toMutableList()
+        var pass = 0
+        while (pass < BOUNDED_REFINEMENT_PASSES) {
+            pass++
+            var improved = false
+            for (i in fixedPrefix until current.size - 1) {
+                var bestJ = -1
+                var bestDelta = -EPSILON
+                val maxJ = minOf(i + BOUNDED_SWAP_WINDOW, current.size - 1)
+                for (j in i + 1..maxJ) {
+                    val affected = affectedEdges(i, j, current.size)
+                    var oldCost = 0f
+                    for (edge in affected) {
+                        oldCost += transitionCost(current[edge], current[edge + 1], config)
+                    }
+                    swap(current, i, j)
+                    var newCost = 0f
+                    for (edge in affected) {
+                        newCost += transitionCost(current[edge], current[edge + 1], config)
+                    }
+                    swap(current, i, j)
+                    val delta = newCost - oldCost
+                    if (delta < bestDelta) {
+                        bestDelta = delta
+                        bestJ = j
+                    }
+                }
+                if (bestJ >= 0) {
+                    swap(current, i, bestJ)
+                    improved = true
+                }
+            }
+            if (!improved) break
+        }
+        return current
+    }
+
+    private fun affectedEdges(i: Int, j: Int, size: Int): IntArray {
+        val edges = IntArray(4)
+        var count = 0
+        fun add(edge: Int) {
+            if (edge < 0 || edge >= size - 1) return
+            for (index in 0 until count) {
+                if (edges[index] == edge) return
+            }
+            edges[count++] = edge
+        }
+        add(i - 1)
+        add(i)
+        add(j - 1)
+        add(j)
+        return edges.copyOf(count)
+    }
+
+    private fun swap(list: MutableList<TrackAudioProfile>, i: Int, j: Int) {
+        val tmp = list[i]
+        list[i] = list[j]
+        list[j] = tmp
     }
 
     private fun totalChainCost(
@@ -354,6 +669,40 @@ object SmartReorderEngine {
 
     private fun sanitizeEnergy(energy: Float): Float =
         if (energy.isFinite()) energy.coerceIn(0f, 1f) else 0f
+
+    private fun sanitizeBpm(bpm: Float): Float =
+        if (bpm.isFinite() && bpm > 0f) bpm else 0f
+
+    private fun sanitizeLufs(lufs: Float): Float =
+        if (lufs.isFinite()) lufs else -14f
+
+    private fun rawBpmDelta(fromBpm: Float, toBpm: Float): Float? {
+        if (!fromBpm.isFinite() || !toBpm.isFinite() || fromBpm <= 0f || toBpm <= 0f) return null
+        return abs(fromBpm - toBpm)
+    }
+
+    private fun isHalfDoubleTimeTransition(fromBpm: Float, toBpm: Float): Boolean {
+        if (!fromBpm.isFinite() || !toBpm.isFinite() || fromBpm <= 0f || toBpm <= 0f) return false
+        val direct = abs(fromBpm - toBpm)
+        val halfDouble = minOf(abs(fromBpm - 2f * toBpm), abs(fromBpm - 0.5f * toBpm))
+        return halfDouble + EPSILON < direct && halfDouble <= LARGE_BPM_JUMP_THRESHOLD
+    }
+
+    private fun isUnknownArtistPlaceholder(value: String): Boolean {
+        val trimmed = value.trim()
+        return trimmed.isEmpty() ||
+            trimmed.equals("<unknown>", ignoreCase = true) ||
+            trimmed.equals("unknown", ignoreCase = true) ||
+            trimmed.equals("unknown artist", ignoreCase = true)
+    }
+
+    private fun isUnknownTitlePlaceholder(value: String): Boolean {
+        val trimmed = value.trim()
+        return trimmed.isEmpty() ||
+            trimmed.equals("<unknown>", ignoreCase = true) ||
+            trimmed.equals("unknown", ignoreCase = true) ||
+            trimmed.equals("unknown title", ignoreCase = true)
+    }
 
     private const val EPSILON = 1e-6f
 }

@@ -56,7 +56,14 @@ class ReplayGainProcessor(
     private var lastMediaId: String? = null
 
     fun setEnabled(value: Boolean) {
+        if (enabled == value) return
         enabled = value
+        if (!value) {
+            clearAppliedReplayGainState()
+            if (!engine.isTransitionRunning()) {
+                setPlayerVolume(engine.masterPlayer, userSelectedVolume)
+            }
+        }
     }
 
     fun setUseAlbumGain(value: Boolean) {
@@ -94,6 +101,13 @@ class ReplayGainProcessor(
         player.volume = clampedVolume
     }
 
+    private fun clearAppliedReplayGainState() {
+        pendingVolume = null
+        lastAppliedVolume = null
+        lastMediaId = null
+        engine.incomingTrackReplayGainVolume = null
+    }
+
     /**
      * Re-applies the last computed RG volume immediately (no IO) unless a
      * crossfade is running, preventing a brief full-volume spike on resume,
@@ -101,6 +115,11 @@ class ReplayGainProcessor(
      */
     fun reapplyLastAppliedVolume(player: Player) {
         if (engine.isTransitionRunning()) return
+        if (!enabled) {
+            clearAppliedReplayGainState()
+            setPlayerVolume(player, userSelectedVolume)
+            return
+        }
         lastAppliedVolume?.let { setPlayerVolume(player, it) }
     }
 
@@ -112,6 +131,11 @@ class ReplayGainProcessor(
      */
     fun prepareForTransition(player: Player) {
         val incomingItem = player.currentMediaItem
+        if (!enabled) {
+            clearAppliedReplayGainState()
+            apply(incomingItem)
+            return
+        }
         cachedVolumeFor(incomingItem)?.let { engine.incomingTrackReplayGainVolume = it }
         apply(incomingItem)
     }
@@ -126,11 +150,17 @@ class ReplayGainProcessor(
         val currentRequestToken = requestToken
 
         if (mediaItem == null) {
+            if (!enabled) {
+                clearAppliedReplayGainState()
+                if (!engine.isTransitionRunning()) {
+                    setPlayerVolume(engine.masterPlayer, userSelectedVolume)
+                }
+            }
             return
         }
 
         if (!enabled) {
-            pendingVolume = null
+            clearAppliedReplayGainState()
             if (!engine.isTransitionRunning()) {
                 setPlayerVolume(engine.masterPlayer, userSelectedVolume)
             }
@@ -238,6 +268,7 @@ class ReplayGainProcessor(
         pendingVolume = null
 
         if (!enabled) {
+            clearAppliedReplayGainState()
             setPlayerVolume(player, userSelectedVolume)
             Timber.tag(TAG).d("ReplayGain: Transition finished, RG disabled — restored userSelectedVolume=%.2f", userSelectedVolume)
             return

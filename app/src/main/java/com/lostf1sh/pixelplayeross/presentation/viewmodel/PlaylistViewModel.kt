@@ -868,11 +868,12 @@ class PlaylistViewModel @Inject constructor(
                 _uiState.value.currentPlaylistSongs.map { it.id }
             }
             if (songIds.isEmpty()) return@launch
+            val songsById = _uiState.value.currentPlaylistSongs.associateBy { it.id }
             val profilesById = withContext(Dispatchers.IO) {
                 djAnalysisRepository.getProfilesForSongs(songIds)
             }
             val audioProfiles = songIds.map { songId ->
-                profilesById[songId] ?: TrackAudioProfile(
+                val profile = profilesById[songId] ?: TrackAudioProfile(
                     songId = songId,
                     bpm = 0f,
                     camelotKey = null,
@@ -883,6 +884,16 @@ class PlaylistViewModel @Inject constructor(
                     outroStartMs = 0L,
                     peakDropMs = 0L
                 )
+                val song = songsById[songId]
+                if (song == null) {
+                    profile
+                } else {
+                    profile.copy(
+                        artist = song.artist,
+                        title = song.title,
+                        filePath = song.path
+                    )
+                }
             }
             val orderedIds = SmartReorderEngine.reorder(
                 tracks = audioProfiles,

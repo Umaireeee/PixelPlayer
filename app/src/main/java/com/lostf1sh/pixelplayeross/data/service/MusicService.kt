@@ -592,7 +592,13 @@ class MusicService : MediaLibraryService() {
 
         serviceScope.launch {
             engine.activeAudioSessionId.collect { sessionId ->
-                externalAudioEffectSession.open(sessionId)
+                if (sessionId > 0) {
+                    engine.setExternalAudioEffectsActive(true)
+                    externalAudioEffectSession.open(sessionId)
+                } else {
+                    externalAudioEffectSession.close()
+                    engine.setExternalAudioEffectsActive(false)
+                }
             }
         }
 
