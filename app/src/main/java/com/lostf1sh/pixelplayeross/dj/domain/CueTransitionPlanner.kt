@@ -155,6 +155,8 @@ object CueTransitionPlanner {
             preset
         }
 
+        val outProfile = outgoing
+        val inProfile = incoming
         val outgoingHasV4 = outgoing != null && outgoing.analysisVersion >= DJ_ANALYSIS_VERSION
         val incomingHasV4 = incoming != null && incoming.analysisVersion >= DJ_ANALYSIS_VERSION
 
@@ -166,7 +168,7 @@ object CueTransitionPlanner {
             0L
         }
         val outgoingOutroMs = if (
-            outgoingHasV4 && outgoing != null &&
+            outgoingHasV4 &&
             outgoing.outroStartMs > 0L &&
             outgoing.outroStartMs < effectiveEndMs
         ) {
@@ -221,12 +223,13 @@ object CueTransitionPlanner {
         val transitionPointMs = if (
             useRideTakeover &&
             (resolvedPreset == TransitionPreset.BLEND || resolvedPreset == TransitionPreset.RISE) &&
+            outProfile != null && inProfile != null &&
             outgoingHasV4 && incomingHasV4
         ) {
             alignTransitionPointToBeat(
                 baseTransitionPointMs = baseTransitionPointMs,
-                outgoing = outgoing!!,
-                incoming = incoming!!,
+                outgoing = outProfile,
+                incoming = inProfile,
                 incomingStartMs = incomingStartMs,
                 tempoRatio = tempoRatio,
                 minAllowedMs = (effectiveEndMs - maxFadeMs).coerceAtLeast(0L),

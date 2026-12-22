@@ -371,6 +371,7 @@ class PcmTrackAnalyzerTest {
             outroSliceStartMs = 92_000L
         )
 
+        assertEquals(120f, analysis.bpm, 1.5f)
         assertTrue(
             analysis.introBeatPhaseMs >= 0L,
             "introBeatPhaseMs=${analysis.introBeatPhaseMs}"
@@ -379,19 +380,23 @@ class PcmTrackAnalyzerTest {
             analysis.outroBeatPhaseMs >= 0L,
             "outroBeatPhaseMs=${analysis.outroBeatPhaseMs}"
         )
+
+        val periodMs = 60_000.0 / analysis.bpm.toDouble()
+        val expectedIntroBeatPhase = ((5_200.0 % periodMs) + periodMs) % periodMs
+        val expectedOutroBeatPhase = ((114_200.0 % periodMs) + periodMs) % periodMs
         assertTrue(
-            circularDistanceMs(analysis.introBeatPhaseMs, 200L, 500L) <= 45L,
-            "introBeatPhaseMs=${analysis.introBeatPhaseMs}"
+            circularDistanceDouble(analysis.introBeatPhaseMs.toDouble(), expectedIntroBeatPhase, periodMs) <= 35.0,
+            "bpm=${analysis.bpm}, introPhase=${analysis.introBeatPhaseMs}, expected=$expectedIntroBeatPhase"
         )
         assertTrue(
-            circularDistanceMs(analysis.outroBeatPhaseMs, 200L, 500L) <= 45L,
-            "outroBeatPhaseMs=${analysis.outroBeatPhaseMs}"
+            circularDistanceDouble(analysis.outroBeatPhaseMs.toDouble(), expectedOutroBeatPhase, periodMs) <= 35.0,
+            "bpm=${analysis.bpm}, outroPhase=${analysis.outroBeatPhaseMs}, expected=$expectedOutroBeatPhase"
         )
     }
 
-    private fun circularDistanceMs(a: Long, b: Long, periodMs: Long): Long {
-        val diff = ((a - b) % periodMs + periodMs) % periodMs
-        return minOf(diff, periodMs - diff)
+    private fun circularDistanceDouble(a: Double, b: Double, period: Double): Double {
+        val diff = ((a - b) % period + period) % period
+        return minOf(diff, period - diff)
     }
 
     private fun assertSafeDefaults(result: RawAudioAnalysis) {

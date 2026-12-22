@@ -115,14 +115,16 @@ class PcmTrackAnalyzer @Inject constructor() {
             sliceStartMs = introOffset,
             sampleRate = safeSampleRate,
             bpm = tempo.bpm,
-            beatStrength = tempo.beatStrength
+            beatStrength = tempo.beatStrength,
+            useTailWindow = false
         )
         val outroBeatPhaseMs = computeBeatPhaseMs(
             slice = outroSource,
             sliceStartMs = outroOffset,
             sampleRate = safeSampleRate,
             bpm = tempo.bpm,
-            beatStrength = tempo.beatStrength
+            beatStrength = tempo.beatStrength,
+            useTailWindow = true
         )
 
         return RawAudioAnalysis(
@@ -156,23 +158,25 @@ class PcmTrackAnalyzer @Inject constructor() {
     private data class TempoAnalysis(val bpm: Float, val beatStrength: Float)
 
     private fun detectTempo(monoPcm: FloatArray, sampleRate: Int): TempoAnalysis {
-        if (monoPcm.size < BPM_FRAME_SIZE * 2 || sampleRate <= 0) {
+        val frameSize = if (sampleRate <= 16_000) 512 else BPM_FRAME_SIZE
+        val hop = frameSize / 2
+        if (monoPcm.size < frameSize * 2 || sampleRate <= 0) {
             return TempoAnalysis(0f, 0f)
         }
 
-        val frameCount = (monoPcm.size - BPM_FRAME_SIZE) / BPM_HOP + 1
+        val frameCount = (monoPcm.size - frameSize) / hop + 1
         if (frameCount < 8) return TempoAnalysis(0f, 0f)
 
-        val halfBins = BPM_FRAME_SIZE / 2 + 1
+        val halfBins = frameSize / 2 + 1
         val prevMag = DoubleArray(halfBins)
-        val frameReal = DoubleArray(BPM_FRAME_SIZE)
-        val frameImag = DoubleArray(BPM_FRAME_SIZE)
-        val hann = FftMath.hannWindow(BPM_FRAME_SIZE)
+        val frameReal = DoubleArray(frameSize)
+        val frameImag = DoubleArray(frameSize)
+        val hann = FftMath.hannWindow(frameSize)
         val onset = DoubleArray(frameCount)
 
         for (f in 0 until frameCount) {
-            val start = f * BPM_HOP
-            for (i in 0 until BPM_FRAME_SIZE) {
+            val start = f * hop
+            for (i in 0 until frameSize) {
                 val sample = monoPcm[start + i]
                 frameReal[i] = if (sample.isFinite()) sample.toDouble() else 0.0
                 frameImag[i] = 0.0
@@ -207,7 +211,7 @@ class PcmTrackAnalyzer @Inject constructor() {
         }
         if (variance <= 1e-12) return TempoAnalysis(0f, 0f)
 
-        val frameRate = sampleRate.toDouble() / BPM_HOP.toDouble()
+        val frameRate = sampleRate.toDouble() / hop.toDouble()
         val minLag = floor(60.0 * frameRate / MAX_BPM_SEARCH).toInt().coerceAtLeast(1)
         val maxLag = ceil(60.0 * frameRate / MIN_BPM_SEARCH).toInt()
             .coerceAtMost(frameCount - 2)
@@ -983,7 +987,8 @@ class PcmTrackAnalyzer @Inject constructor() {
         sliceStartMs: Long,
         sampleRate: Int,
         bpm: Float,
-        beatStrength: Float
+        beatStrength: Float,
+        useTailWindow: Boolean = false
     ): Long {
         if (slice == null || slice.size < sampleRate || sampleRate <= 0 ||
             !bpm.isFinite() || bpm !in 65f..170f || beatStrength < 0.18f
@@ -993,17 +998,26 @@ class PcmTrackAnalyzer @Inject constructor() {
         val beatPeriodMs = 60_000.0 / bpm.toDouble()
         if (!beatPeriodMs.isFinite() || beatPeriodMs <= 0.0) return -1L
 
+        val maxWindowSamples = min(slice.size, sampleRate * 10)
+        val windowStartSample = if (useTailWindow && slice.size > maxWindowSamples) {
+            slice.size - maxWindowSamples
+        } else {
+            0
+        }
+        val effectiveSliceStartMs = sliceStartMs.toDouble() +
+            (windowStartSample.toDouble() * 1000.0 / sampleRate.toDouble())
+
         val rc = 1.0 / (2.0 * PI * 180.0)
         val dt = 1.0 / sampleRate.toDouble()
         val a = (dt / (rc + dt)).toFloat()
 
         val frameSize = max(1, sampleRate / 100)
-        val frameCount = slice.size / frameSize
+        val frameCount = maxWindowSamples / frameSize
         if (frameCount <= 1) return -1L
         val frameRms = FloatArray(frameCount)
 
         var y = 0f
-        var cursor = 0
+        var cursor = windowStartSample
         for (f in 0 until frameCount) {
             var sumSquares = 0.0
             for (i in 0 until frameSize) {
@@ -1021,33 +1035,28 @@ class PcmTrackAnalyzer @Inject constructor() {
         for (f in 1 until frameCount) {
             val flux = max(0.0, (frameRms[f] - frameRms[f - 1]).toDouble())
             if (flux <= 0.0) continue
-            val tMs = f * frameDurationMs
-            val phaseFrac = (tMs % beatPeriodMs) / beatPeriodMs
-            val bin = (phaseFrac * binCount).toInt().coerceIn(0, binCount - 1)
+            val absTimeMs = effectiveSliceStartMs + f * frameDurationMs
+            val wrappedMs = ((absTimeMs % beatPeriodMs) + beatPeriodMs) % beatPeriodMs
+            val bin = ((wrappedMs / beatPeriodMs) * binCount).toInt().coerceIn(0, binCount - 1)
             hist[bin] += flux
         }
 
-        val smoothed = DoubleArray(binCount)
+        var bestBin = -1
+        var bestVal = 0.0
         for (b in 0 until binCount) {
-            smoothed[b] = 0.25 * hist[(b - 1 + binCount) % binCount] +
-                0.50 * hist[b] +
-                0.25 * hist[(b + 1) % binCount]
-        }
-        var bestBin = 0
-        var bestValue = smoothed[0]
-        for (b in 1 until binCount) {
-            if (smoothed[b] > bestValue) {
-                bestValue = smoothed[b]
+            val prev = hist[(b - 1 + binCount) % binCount]
+            val curr = hist[b]
+            val next = hist[(b + 1) % binCount]
+            val smoothed = 0.25 * prev + 0.50 * curr + 0.25 * next
+            if (smoothed > bestVal) {
+                bestVal = smoothed
                 bestBin = b
             }
         }
-        if (bestValue <= 1e-9) return -1L
+        if (bestBin < 0 || bestVal <= 1e-9) return -1L
 
-        val localPhaseMs = (bestBin.toDouble() + 0.5) * beatPeriodMs / binCount.toDouble()
-        val absPhaseMs = ((sliceStartMs.toDouble() + localPhaseMs) % beatPeriodMs +
-            beatPeriodMs) % beatPeriodMs
-        return absPhaseMs.roundToLong()
-            .coerceIn(0L, beatPeriodMs.roundToLong().coerceAtLeast(1L))
+        val absPhaseMs = (bestBin.toDouble() + 0.5) * beatPeriodMs / binCount.toDouble()
+        return absPhaseMs.roundToLong().coerceIn(0L, beatPeriodMs.roundToLong().coerceAtLeast(1L))
     }
 
     private fun computePeakDropMs(
