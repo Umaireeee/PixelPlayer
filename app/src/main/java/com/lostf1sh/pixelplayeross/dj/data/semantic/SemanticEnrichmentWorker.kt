@@ -13,6 +13,7 @@ import dagger.hilt.EntryPoint
 import dagger.hilt.InstallIn
 import dagger.hilt.android.EntryPointAccessors
 import dagger.hilt.components.SingletonComponent
+import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
 import timber.log.Timber
@@ -50,7 +51,7 @@ class SemanticEnrichmentWorker(
             setProgress(workDataOf(PROGRESS_DONE to 0, PROGRESS_TOTAL to total))
 
             for (chunk in pending.chunked(BATCH_SIZE)) {
-                ensureActive()
+                coroutineContext.ensureActive()
                 val batchResult = repository.enrichAndSaveChunk(chunk)
                 if (batchResult.isFailure) {
                     val reason = batchResult.exceptionOrNull()?.message
