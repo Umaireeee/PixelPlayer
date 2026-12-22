@@ -159,8 +159,126 @@ class PcmTrackAnalyzerTest {
             warm.punch + 0.20f < beat.punch,
             "smooth=${warm.punch}, beat=${beat.punch}"
         )
-        assertEquals(2, warm.analysisVersion)
-        assertEquals(2, beat.analysisVersion)
+        assertEquals(3, warm.analysisVersion)
+        assertEquals(3, beat.analysisVersion)
+    }
+
+    @Test
+    fun `sustained rhythmic punch beats a single quiet to loud jump`() {
+        val sr = 11_025
+        val seconds = 6
+        val totalSamples = sr * seconds
+        val jumpPcm = FloatArray(totalSamples) { i ->
+            val amplitude = if (i < totalSamples / 2) 0.05 else 0.8
+            (amplitude * sin(2.0 * PI * 440.0 * i / sr)).toFloat()
+        }
+        val beatPcm = FloatArray(totalSamples)
+        val beatInterval = (60.0 / 120.0 * sr).roundToInt()
+        val clickLength = (sr * 0.02).roundToInt()
+        var position = 0
+        while (position < beatPcm.size) {
+            for (i in 0 until clickLength) {
+                val idx = position + i
+                if (idx >= beatPcm.size) break
+                val t = i.toDouble() / sr
+                beatPcm[idx] += (0.8 * exp(-t / 0.004) * sin(2.0 * PI * 1000.0 * t)).toFloat()
+            }
+            position += beatInterval
+        }
+
+        val analyzer = PcmTrackAnalyzer()
+        val jump = analyzer.analyze(jumpPcm, sr, seconds * 1000L)
+        val beat = analyzer.analyze(beatPcm, sr, seconds * 1000L)
+
+        assertTrue(
+            beat.punch > jump.punch + 0.15f,
+            "Expected steady beat punch to beat single jump: jump=${jump.punch}, beat=${beat.punch}"
+        )
+    }
+
+    @Test
+    fun `loud pure sine scores lower energy than loud rhythmic broadband signal`() {
+        val sr = 11_025
+        val seconds = 6
+        val totalSamples = sr * seconds
+        val sinePcm = FloatArray(totalSamples) { i ->
+            (0.8 * sin(2.0 * PI * 440.0 * i / sr)).toFloat()
+        }
+
+        val rhythmPcm = FloatArray(totalSamples)
+        val beatInterval = sr / 2
+        val burstLength = (sr * 0.09).toInt()
+        var noiseState = 0x12345678L
+        fun nextNoise(): Float {
+            noiseState = (noiseState * 1664525L + 1013904223L) and 0xFFFFFFFFL
+            return ((noiseState shr 8).toInt() and 0xFFFF) / 32768f - 1f
+        }
+        var position = 0
+        while (position < totalSamples) {
+            for (i in 0 until burstLength) {
+                val idx = position + i
+                if (idx >= totalSamples) break
+                val t = i.toDouble() / sr
+                val envelope = exp(-t / 0.025)
+                val tone = sin(2.0 * PI * 180.0 * t)
+                rhythmPcm[idx] = ((0.75 * nextNoise() + 0.35 * tone) * envelope).toFloat()
+            }
+            position += beatInterval
+        }
+
+        val analyzer = PcmTrackAnalyzer()
+        val sine = analyzer.analyze(sinePcm, sr, seconds * 1000L)
+        val rhythm = analyzer.analyze(rhythmPcm, sr, seconds * 1000L)
+
+        assertTrue(sine.energy in 0f..1f && rhythm.energy in 0f..1f)
+        assertTrue(
+            rhythm.energy > sine.energy + 0.20f,
+            "Expected rhythmic broadband energy above pure sine: sine=${sine.energy}, rhythm=${rhythm.energy}"
+        )
+    }
+
+    @Test
+    fun `bass-heavy broadband groove keeps higher energy than pure low-mid tone`() {
+        val sr = 11_025
+        val seconds = 6
+        val totalSamples = sr * seconds
+        val tonePcm = FloatArray(totalSamples) { i ->
+            (0.75 * sin(2.0 * PI * 300.0 * i / sr)).toFloat()
+        }
+
+        val groovePcm = FloatArray(totalSamples) { i ->
+            (0.65 * sin(2.0 * PI * 80.0 * i / sr)).toFloat()
+        }
+        val beatInterval = sr / 2
+        val burstLength = (sr * 0.08).toInt()
+        var noiseState = 0x2468ACE1L
+        fun nextNoise(): Float {
+            noiseState = (noiseState * 1664525L + 1013904223L) and 0xFFFFFFFFL
+            return ((noiseState shr 8).toInt() and 0xFFFF) / 32768f - 1f
+        }
+        var position = 0
+        while (position < groovePcm.size) {
+            for (i in 0 until burstLength) {
+                val idx = position + i
+                if (idx >= groovePcm.size) break
+                val t = i.toDouble() / sr
+                val envelope = exp(-t / 0.025)
+                val highHit = sin(2.0 * PI * 1800.0 * t)
+                groovePcm[idx] = (
+                    groovePcm[idx] + ((0.45 * nextNoise() + 0.30 * highHit) * envelope).toFloat()
+                ).coerceIn(-1f, 1f)
+            }
+            position += beatInterval
+        }
+
+        val analyzer = PcmTrackAnalyzer()
+        val tone = analyzer.analyze(tonePcm, sr, seconds * 1000L)
+        val groove = analyzer.analyze(groovePcm, sr, seconds * 1000L)
+
+        assertTrue(
+            groove.energy > tone.energy + 0.20f,
+            "Expected bass-heavy groove energy above pure tone: tone=${tone.energy}, groove=${groove.energy}"
+        )
     }
 
     private fun assertSafeDefaults(result: RawAudioAnalysis) {

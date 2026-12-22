@@ -1,7 +1,7 @@
 package com.lostf1sh.pixelplayeross.dj.domain
 
 /** Bumped whenever the PCM analyzer gains new cached features that require a refresh. */
-const val DJ_ANALYSIS_VERSION = 2
+const val DJ_ANALYSIS_VERSION = 3
 
 enum class CamelotMode { A, B }
 

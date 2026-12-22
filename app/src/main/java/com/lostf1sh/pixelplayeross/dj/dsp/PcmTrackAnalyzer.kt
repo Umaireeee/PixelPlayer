@@ -65,16 +65,22 @@ class PcmTrackAnalyzer @Inject constructor() {
         }
 
         val lufs = computeLufs(monoPcm)
-        val energy = computeEnergy(monoPcm, lufs)
-        val bpm = detectBpm(monoPcm, safeSampleRate)
+        val spectral = computeSpectralFeatures(monoPcm, safeSampleRate)
+        val tempo = detectTempo(monoPcm, safeSampleRate)
+        val punch = computePunch(monoPcm, safeSampleRate, tempo.beatStrength)
+        val energy = computeEnergy(
+            monoPcm = monoPcm,
+            sampleRate = safeSampleRate,
+            punch = punch,
+            spectralActivity = spectral.activity,
+            upperMidExcitation = spectral.upperMidExcitation
+        )
         val camelotKey = detectCamelotKey(monoPcm, safeSampleRate)
         val cues = computeCuePoints(monoPcm, safeSampleRate, effectiveDurationMs)
         val peaks = computeWaveformPeaks(monoPcm, bins)
-        val brightness = computeBrightness(monoPcm, safeSampleRate)
-        val punch = computePunch(monoPcm, safeSampleRate)
 
         return RawAudioAnalysis(
-            bpm = if (bpm.isFinite()) bpm else 0f,
+            bpm = if (tempo.bpm.isFinite()) tempo.bpm else 0f,
             camelotKey = camelotKey,
             energy = energy,
             lufs = lufs,
@@ -82,7 +88,7 @@ class PcmTrackAnalyzer @Inject constructor() {
             outroStartMs = cues.second,
             peakDropMs = cues.third,
             waveformPeaks = peaks,
-            brightness = brightness,
+            brightness = spectral.brightness,
             punch = punch,
             analysisVersion = DJ_ANALYSIS_VERSION
         )
@@ -95,13 +101,17 @@ class PcmTrackAnalyzer @Inject constructor() {
     }
 
     // ---------------------------------------------------------------------------------------------
-    // BPM detection: spectral flux onset envelope -> autocorrelation -> parabolic interpolation
+    // BPM detection + periodic beat strength: spectral flux onset envelope -> autocorrelation
     // ---------------------------------------------------------------------------------------------
-    private fun detectBpm(monoPcm: FloatArray, sampleRate: Int): Float {
-        if (monoPcm.size < BPM_FRAME_SIZE * 2 || sampleRate <= 0) return 0f
+    private data class TempoAnalysis(val bpm: Float, val beatStrength: Float)
+
+    private fun detectTempo(monoPcm: FloatArray, sampleRate: Int): TempoAnalysis {
+        if (monoPcm.size < BPM_FRAME_SIZE * 2 || sampleRate <= 0) {
+            return TempoAnalysis(0f, 0f)
+        }
 
         val frameCount = (monoPcm.size - BPM_FRAME_SIZE) / BPM_HOP + 1
-        if (frameCount < 8) return 0f
+        if (frameCount < 8) return TempoAnalysis(0f, 0f)
 
         val halfBins = BPM_FRAME_SIZE / 2 + 1
         val prevMag = DoubleArray(halfBins)
@@ -137,7 +147,7 @@ class PcmTrackAnalyzer @Inject constructor() {
             if (v > maxOnset) maxOnset = v
             sum += v
         }
-        if (maxOnset <= 1e-9) return 0f
+        if (maxOnset <= 1e-9) return TempoAnalysis(0f, 0f)
         val mean = sum / frameCount
 
         var variance = 0.0
@@ -145,13 +155,13 @@ class PcmTrackAnalyzer @Inject constructor() {
             val d = v - mean
             variance += d * d
         }
-        if (variance <= 1e-12) return 0f
+        if (variance <= 1e-12) return TempoAnalysis(0f, 0f)
 
         val frameRate = sampleRate.toDouble() / BPM_HOP.toDouble()
         val minLag = floor(60.0 * frameRate / MAX_BPM_SEARCH).toInt().coerceAtLeast(1)
         val maxLag = ceil(60.0 * frameRate / MIN_BPM_SEARCH).toInt()
             .coerceAtMost(frameCount - 2)
-        if (maxLag <= minLag + 1) return 0f
+        if (maxLag <= minLag + 1) return TempoAnalysis(0f, 0f)
 
         val acf = DoubleArray(maxLag + 2)
         for (lag in 1..maxLag + 1) {
@@ -164,6 +174,7 @@ class PcmTrackAnalyzer @Inject constructor() {
             acf[lag] = acc / limit
         }
 
+        val zeroLagVariance = variance / frameCount
         var bestLag = -1
         var bestScore = Double.NEGATIVE_INFINITY
         for (lag in minLag..maxLag) {
@@ -188,7 +199,18 @@ class PcmTrackAnalyzer @Inject constructor() {
             }
         }
         val bestValue = if (bestLag >= 0) acf[bestLag] else Double.NEGATIVE_INFINITY
-        if (bestLag < 0 || !bestValue.isFinite() || bestValue <= 0.0) return 0f
+        if (bestLag < 0 || !bestValue.isFinite() || bestValue <= 0.0) {
+            return TempoAnalysis(0f, 0f)
+        }
+
+        val rawBeatStrength = if (zeroLagVariance > 1e-12) {
+            (bestValue / zeroLagVariance).coerceIn(0.0, 1.0)
+        } else {
+            0.0
+        }
+        val beatStrength = (
+            (rawBeatStrength - BEAT_STRENGTH_FLOOR) / BEAT_STRENGTH_SPAN
+            ).coerceIn(0.0, 1.0)
 
         val y0 = acf[bestLag - 1]
         val y1 = acf[bestLag]
@@ -200,10 +222,14 @@ class PcmTrackAnalyzer @Inject constructor() {
             0.0
         }
         val refinedLag = bestLag + delta
-        if (!refinedLag.isFinite() || refinedLag <= 0.0) return 0f
+        if (!refinedLag.isFinite() || refinedLag <= 0.0) {
+            return TempoAnalysis(0f, beatStrength.toFloat())
+        }
 
         var bpm = 60.0 * frameRate / refinedLag
-        if (!bpm.isFinite() || bpm <= 0.0) return 0f
+        if (!bpm.isFinite() || bpm <= 0.0) {
+            return TempoAnalysis(0f, beatStrength.toFloat())
+        }
 
         // Octave-fold into the DJ-friendly 75..165 BPM window.
         var guard = 0
@@ -211,7 +237,7 @@ class PcmTrackAnalyzer @Inject constructor() {
         guard = 0
         while (bpm > MAX_OUTPUT_BPM && guard++ < 8) bpm /= 2.0
 
-        return bpm.toFloat()
+        return TempoAnalysis(bpm.toFloat(), beatStrength.toFloat())
     }
 
     /**
@@ -389,7 +415,48 @@ class PcmTrackAnalyzer @Inject constructor() {
         return lufs.toFloat().coerceIn(MIN_LUFS, MAX_LUFS)
     }
 
-    private fun computeEnergy(monoPcm: FloatArray, lufs: Float): Float {
+    private fun computeActiveLoudness(monoPcm: FloatArray, sampleRate: Int): Float {
+        val n = monoPcm.size
+        if (n == 0 || sampleRate <= 0) return 0f
+        val windowSamples = min(n, (sampleRate / 4).coerceAtLeast(1))
+        val windowCount = max(1, n / windowSamples)
+        val windowRms = DoubleArray(windowCount)
+
+        for (w in 0 until windowCount) {
+            val start = w * windowSamples
+            val end = min(n, start + windowSamples)
+            var sumSquares = 0.0
+            var count = 0
+            for (i in start until end) {
+                val sample = monoPcm[i]
+                if (!sample.isFinite()) continue
+                val v = sample.toDouble()
+                sumSquares += v * v
+                count++
+            }
+            windowRms[w] = if (count > 0) sqrt(sumSquares / count) else 0.0
+        }
+
+        windowRms.sort()
+        val percentileIndex = (ceil(windowCount * 0.75).toInt() - 1)
+            .coerceIn(0, windowCount - 1)
+        val activeRms = windowRms[percentileIndex]
+        if (!activeRms.isFinite() || activeRms <= 0.0) return 0f
+        val db = 20.0 * log10(activeRms)
+        if (!db.isFinite()) return 0f
+        return (
+            (db - ACTIVE_LOUDNESS_MIN_DB) /
+                (ACTIVE_LOUDNESS_MAX_DB - ACTIVE_LOUDNESS_MIN_DB)
+            ).coerceIn(0.0, 1.0).toFloat()
+    }
+
+    private fun computeEnergy(
+        monoPcm: FloatArray,
+        sampleRate: Int,
+        punch: Float,
+        spectralActivity: Float,
+        upperMidExcitation: Float
+    ): Float {
         if (monoPcm.isEmpty()) return 0f
         var sumSquares = 0.0
         for (sample in monoPcm) {
@@ -398,16 +465,39 @@ class PcmTrackAnalyzer @Inject constructor() {
             sumSquares += v * v
         }
         if (sumSquares <= SILENCE_THRESHOLD) return 0f
-        if (!lufs.isFinite()) return 0f
-        return ((lufs - MIN_LUFS) / (MAX_LUFS - MIN_LUFS)).coerceIn(0f, 1f)
+
+        val activeLoudness = computeActiveLoudness(monoPcm, sampleRate)
+        val drive = if (punch.isFinite()) punch.coerceIn(0f, 1f) else 0f
+        val activity = if (spectralActivity.isFinite()) spectralActivity.coerceIn(0f, 1f) else 0f
+        val excitation = if (upperMidExcitation.isFinite()) {
+            upperMidExcitation.coerceIn(0f, 1f)
+        } else {
+            0f
+        }
+        val energy = 0.25f * activeLoudness +
+            0.35f * activity +
+            0.20f * excitation +
+            0.20f * drive
+        return if (energy.isFinite()) energy.coerceIn(0f, 1f) else 0f
     }
 
     // ---------------------------------------------------------------------------------------------
-    // Mood / texture features: spectral brightness and transient punch (both 0f..1f)
+    // Mood / texture features: spectral brightness, activity, upper-mid excitation and punch
     // ---------------------------------------------------------------------------------------------
-    private fun computeBrightness(monoPcm: FloatArray, sampleRate: Int): Float {
+    private data class SpectralFeatures(
+        val brightness: Float,
+        val activity: Float,
+        val upperMidExcitation: Float
+    )
+
+    private fun computeSpectralFeatures(
+        monoPcm: FloatArray,
+        sampleRate: Int
+    ): SpectralFeatures {
         val n = monoPcm.size
-        if (n < SPECTRAL_FFT_SIZE || sampleRate <= 0) return 0f
+        if (n < SPECTRAL_FFT_SIZE || sampleRate <= 0) {
+            return SpectralFeatures(0f, 0f, 0f)
+        }
 
         val fftSize = SPECTRAL_FFT_SIZE
         val halfBins = fftSize / 2
@@ -421,17 +511,25 @@ class PcmTrackAnalyzer @Inject constructor() {
             MAX_SPECTRAL_FRAMES,
             if (n < fftSize) 0 else (n - fftSize) / hop + 1
         )
-        if (frameCount <= 0) return 0f
+        if (frameCount <= 0) return SpectralFeatures(0f, 0f, 0f)
 
         val real = DoubleArray(fftSize)
         val imag = DoubleArray(fftSize)
         val hann = FftMath.hannWindow(fftSize)
         val hzPerBin = sampleRate.toDouble() / fftSize.toDouble()
+        val maxBrightnessHz = min(
+            BRIGHTNESS_MAX_ANALYSIS_HZ,
+            sampleRate.toDouble() * BRIGHTNESS_MAX_SAMPLE_RATE_FRACTION
+        )
 
+        val prevMagnitude = DoubleArray(halfBins + 1)
         var magnitudeSum = 0.0
+        var upperMidMagnitudeSum = 0.0
         var weightedFrequencySum = 0.0
         var lowBandPower = 0.0
         var highBandPower = 0.0
+        var spectralMagnitudeSum = 0.0
+        var positiveFluxSum = 0.0
 
         for (frame in 0 until frameCount) {
             val base = frame * hop
@@ -444,39 +542,85 @@ class PcmTrackAnalyzer @Inject constructor() {
             FftMath.fft(real, imag)
 
             for (k in 1..halfBins) {
-                val mag = hypot(real[k], imag[k])
-                if (!mag.isFinite() || mag <= 0.0) continue
+                val rawMag = hypot(real[k], imag[k])
+                val mag = if (rawMag.isFinite() && rawMag > 0.0) rawMag else 0.0
                 val freq = k * hzPerBin
-                val power = mag * mag
-                magnitudeSum += mag
-                weightedFrequencySum += freq * mag
-                if (freq < BRIGHTNESS_LOW_BAND_HZ) {
-                    lowBandPower += power
-                } else if (freq >= BRIGHTNESS_HIGH_BAND_HZ) {
-                    highBandPower += power
+                spectralMagnitudeSum += mag
+                if (freq <= maxBrightnessHz && mag > 0.0) {
+                    val power = mag * mag
+                    magnitudeSum += mag
+                    weightedFrequencySum += freq * mag
+                    if (freq >= UPPER_MID_LOW_HZ && freq <= UPPER_MID_HIGH_HZ) {
+                        upperMidMagnitudeSum += mag
+                    }
+                    if (freq < BRIGHTNESS_LOW_BAND_HZ) {
+                        lowBandPower += power
+                    } else if (freq >= BRIGHTNESS_HIGH_BAND_HZ) {
+                        highBandPower += power
+                    }
                 }
+                if (frame > 0) {
+                    val diff = mag - prevMagnitude[k]
+                    if (diff > 0.0) positiveFluxSum += diff
+                }
+                prevMagnitude[k] = mag
             }
         }
 
-        if (magnitudeSum <= SILENCE_THRESHOLD || weightedFrequencySum <= 0.0) return 0f
-        val centroidHz = weightedFrequencySum / magnitudeSum
-        if (!centroidHz.isFinite() || centroidHz <= 0.0) return 0f
+        if (spectralMagnitudeSum <= SILENCE_THRESHOLD) {
+            return SpectralFeatures(0f, 0f, 0f)
+        }
 
-        val centroidNorm = (
-            (ln(centroidHz) - ln(BRIGHTNESS_MIN_HZ)) /
-                (ln(BRIGHTNESS_MAX_HZ) - ln(BRIGHTNESS_MIN_HZ))
-            ).coerceIn(0.0, 1.0)
-        val bandTotal = lowBandPower + highBandPower
-        val highRatio = if (bandTotal > SILENCE_THRESHOLD) {
-            (highBandPower / bandTotal).coerceIn(0.0, 1.0)
+        val fluxRatio = if (spectralMagnitudeSum > SILENCE_THRESHOLD) {
+            positiveFluxSum / spectralMagnitudeSum
         } else {
             0.0
         }
-        val brightness = 0.70 * centroidNorm + 0.30 * (highRatio / BRIGHTNESS_HIGH_RATIO_SPAN).coerceIn(0.0, 1.0)
-        return if (brightness.isFinite()) brightness.toFloat().coerceIn(0f, 1f) else 0f
+        val activity = (fluxRatio / SPECTRAL_FLUX_SPAN).coerceIn(0.0, 1.0)
+        val upperMidRatio = if (magnitudeSum > SILENCE_THRESHOLD) {
+            upperMidMagnitudeSum / magnitudeSum
+        } else {
+            0.0
+        }
+        val upperMidExcitation = (
+            (upperMidRatio - UPPER_MID_RATIO_FLOOR) / UPPER_MID_RATIO_SPAN
+            ).coerceIn(0.0, 1.0)
+
+        var brightness = 0.0
+        if (magnitudeSum > SILENCE_THRESHOLD && weightedFrequencySum > 0.0) {
+            val centroidHz = weightedFrequencySum / magnitudeSum
+            if (centroidHz.isFinite() && centroidHz > 0.0) {
+                val centroidNorm = (
+                    (ln(centroidHz) - ln(BRIGHTNESS_MIN_HZ)) /
+                        (ln(BRIGHTNESS_MAX_HZ) - ln(BRIGHTNESS_MIN_HZ))
+                    ).coerceIn(0.0, 1.0)
+                val bandTotal = lowBandPower + highBandPower
+                val highRatio = if (bandTotal > SILENCE_THRESHOLD) {
+                    (highBandPower / bandTotal).coerceIn(0.0, 1.0)
+                } else {
+                    0.0
+                }
+                brightness = 0.70 * centroidNorm +
+                    0.30 * (highRatio / BRIGHTNESS_HIGH_RATIO_SPAN).coerceIn(0.0, 1.0)
+            }
+        }
+
+        return SpectralFeatures(
+            brightness = if (brightness.isFinite()) brightness.toFloat().coerceIn(0f, 1f) else 0f,
+            activity = if (activity.isFinite()) activity.toFloat().coerceIn(0f, 1f) else 0f,
+            upperMidExcitation = if (upperMidExcitation.isFinite()) {
+                upperMidExcitation.toFloat().coerceIn(0f, 1f)
+            } else {
+                0f
+            }
+        )
     }
 
-    private fun computePunch(monoPcm: FloatArray, sampleRate: Int): Float {
+    private fun computePunch(
+        monoPcm: FloatArray,
+        sampleRate: Int,
+        beatStrength: Float
+    ): Float {
         val n = monoPcm.size
         if (n < PUNCH_MIN_SAMPLES || sampleRate <= 0) return 0f
 
@@ -488,7 +632,6 @@ class PcmTrackAnalyzer @Inject constructor() {
 
         val frameRms = FloatArray(frameCount)
         var sumRms = 0.0
-        var maxRms = 0.0
         for (f in 0 until frameCount) {
             val start = f * hop
             var sumSquares = 0.0
@@ -500,28 +643,51 @@ class PcmTrackAnalyzer @Inject constructor() {
             }
             val rms = sqrt(sumSquares / frameSize)
             frameRms[f] = rms.toFloat()
-            if (rms > 0.0) {
-                sumRms += rms
-                if (rms > maxRms) maxRms = rms
-            }
+            if (rms > 0.0) sumRms += rms
         }
 
         val meanRms = sumRms / frameCount
-        if (!meanRms.isFinite() || meanRms <= 1e-6 || maxRms <= 0.0) return 0f
+        if (!meanRms.isFinite() || meanRms <= 1e-6) return 0f
 
-        var maxOnsetDelta = 0.0
+        val positiveJumps = DoubleArray(frameCount - 1)
+        var positiveCount = 0
+        var sumPositiveJumps = 0.0
         for (f in 1 until frameCount) {
             val delta = frameRms[f].toDouble() - frameRms[f - 1].toDouble()
-            if (delta > maxOnsetDelta) maxOnsetDelta = delta
+            if (delta > 0.0) {
+                val normalizedJump = delta / meanRms
+                positiveJumps[positiveCount++] = normalizedJump
+                sumPositiveJumps += normalizedJump
+            }
         }
 
-        val crest = maxRms / meanRms
-        val crestNorm = ((crest - PUNCH_CREST_FLOOR) / PUNCH_CREST_SPAN).coerceIn(0.0, 1.0)
-        val transientRatio = maxOnsetDelta / meanRms
-        val onsetNorm = (
-            (transientRatio - PUNCH_ONSET_FLOOR) / PUNCH_ONSET_SPAN
+        val meanPositiveJump = if (frameCount > 1) {
+            sumPositiveJumps / (frameCount - 1)
+        } else {
+            0.0
+        }
+        var p90Jump = 0.0
+        if (positiveCount > 0) {
+            val sortedJumps = positiveJumps.copyOf(positiveCount)
+            sortedJumps.sort()
+            val p90Index = (ceil(positiveCount * 0.90).toInt() - 1)
+                .coerceIn(0, positiveCount - 1)
+            p90Jump = sortedJumps[p90Index]
+        }
+
+        val p90Norm = (
+            (p90Jump - PUNCH_SUSTAINED_ONSET_FLOOR) / PUNCH_SUSTAINED_ONSET_SPAN
             ).coerceIn(0.0, 1.0)
-        val punch = 0.45 * crestNorm + 0.55 * onsetNorm
+        val meanJumpNorm = (
+            (meanPositiveJump - PUNCH_MEAN_JUMP_FLOOR) / PUNCH_MEAN_JUMP_SPAN
+            ).coerceIn(0.0, 1.0)
+        val onsetPunch = 0.55 * p90Norm + 0.45 * meanJumpNorm
+        val periodic = if (beatStrength.isFinite()) {
+            beatStrength.toDouble().coerceIn(0.0, 1.0)
+        } else {
+            0.0
+        }
+        val punch = 0.55 * onsetPunch + 0.45 * periodic
         return if (punch.isFinite()) punch.toFloat().coerceIn(0f, 1f) else 0f
     }
 
@@ -696,17 +862,29 @@ class PcmTrackAnalyzer @Inject constructor() {
 
         const val SPECTRAL_FFT_SIZE = 2048
         const val MAX_SPECTRAL_FRAMES = 256
-        const val BRIGHTNESS_LOW_BAND_HZ = 500.0
-        const val BRIGHTNESS_HIGH_BAND_HZ = 2000.0
-        const val BRIGHTNESS_MIN_HZ = 150.0
-        const val BRIGHTNESS_MAX_HZ = 5000.0
-        const val BRIGHTNESS_HIGH_RATIO_SPAN = 0.60
+        const val BRIGHTNESS_LOW_BAND_HZ = 450.0
+        const val BRIGHTNESS_HIGH_BAND_HZ = 1400.0
+        const val BRIGHTNESS_MIN_HZ = 250.0
+        const val BRIGHTNESS_MAX_HZ = 3200.0
+        const val BRIGHTNESS_HIGH_RATIO_SPAN = 0.45
+        const val BRIGHTNESS_MAX_ANALYSIS_HZ = 4500.0
+        const val BRIGHTNESS_MAX_SAMPLE_RATE_FRACTION = 0.42
+
+        const val ACTIVE_LOUDNESS_MIN_DB = -26.0
+        const val ACTIVE_LOUDNESS_MAX_DB = -6.0
+        const val SPECTRAL_FLUX_SPAN = 0.30
+        const val UPPER_MID_LOW_HZ = 800.0
+        const val UPPER_MID_HIGH_HZ = 3800.0
+        const val UPPER_MID_RATIO_FLOOR = 0.10
+        const val UPPER_MID_RATIO_SPAN = 0.45
+        const val BEAT_STRENGTH_FLOOR = 0.05
+        const val BEAT_STRENGTH_SPAN = 0.45
 
         const val PUNCH_MIN_SAMPLES = 512
-        const val PUNCH_CREST_FLOOR = 1.2
-        const val PUNCH_CREST_SPAN = 3.8
-        const val PUNCH_ONSET_FLOOR = 0.15
-        const val PUNCH_ONSET_SPAN = 2.0
+        const val PUNCH_SUSTAINED_ONSET_FLOOR = 0.12
+        const val PUNCH_SUSTAINED_ONSET_SPAN = 0.85
+        const val PUNCH_MEAN_JUMP_FLOOR = 0.03
+        const val PUNCH_MEAN_JUMP_SPAN = 0.35
 
         // Krumhansl-Schmuckler key profiles (C = index 0 .. B = index 11).
         val MAJOR_PROFILE = doubleArrayOf(

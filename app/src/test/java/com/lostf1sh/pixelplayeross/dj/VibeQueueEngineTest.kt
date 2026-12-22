@@ -2,6 +2,7 @@ package com.lostf1sh.pixelplayeross.dj
 
 import com.lostf1sh.pixelplayeross.dj.domain.CamelotKey
 import com.lostf1sh.pixelplayeross.dj.domain.CamelotMode
+import com.lostf1sh.pixelplayeross.dj.domain.DJ_ANALYSIS_VERSION
 import com.lostf1sh.pixelplayeross.dj.domain.TrackVibeCandidate
 import com.lostf1sh.pixelplayeross.dj.domain.VibePreset
 import com.lostf1sh.pixelplayeross.dj.domain.VibeQueueEngine
@@ -16,16 +17,17 @@ class VibeQueueEngineTest {
     private fun track(
         id: String,
         artist: String = "Artist $id",
+        title: String = id,
         bpm: Float = 100f,
         energy: Float = 0.5f,
         brightness: Float = 0.5f,
         punch: Float = 0.5f,
         key: CamelotKey? = key8A,
-        analysisVersion: Int = 2
+        analysisVersion: Int = DJ_ANALYSIS_VERSION
     ): TrackVibeCandidate = TrackVibeCandidate(
         songId = id,
         artist = artist,
-        title = id,
+        title = title,
         bpm = bpm,
         camelotKey = key,
         energy = energy,
@@ -366,6 +368,178 @@ class VibeQueueEngineTest {
         assertTrue(
             excludedQueue.first() != defaultOpener,
             "Expected excludeFirstSongId to avoid $defaultOpener, queue=$excludedQueue"
+        )
+    }
+
+    @Test
+    fun `duplicate canonical titles with different song ids never appear together`() {
+        val cornfieldA = track(
+            id = "cornA",
+            title = "Cornfield Chase",
+            bpm = 100f,
+            energy = 0.55f,
+            brightness = 0.50f,
+            punch = 0.55f
+        )
+        val cornfieldB = track(
+            id = "cornB",
+            title = "02. y2mate.com - Cornfield Chase (Official Audio).mp3",
+            bpm = 100f,
+            energy = 0.55f,
+            brightness = 0.50f,
+            punch = 0.55f
+        )
+        val saaiyaanOfficial = track(
+            id = "saaiOfficial",
+            title = "Saaiyaan (Official Video)",
+            bpm = 100f,
+            energy = 0.58f,
+            brightness = 0.52f,
+            punch = 0.58f
+        )
+        val saaiyaanPlain = track(
+            id = "saaiPlain",
+            title = "Saaiyaan",
+            bpm = 100f,
+            energy = 0.58f,
+            brightness = 0.52f,
+            punch = 0.58f
+        )
+        val fillers = (0 until 6).map { index ->
+            track(
+                id = "filler$index",
+                title = "Filler Track $index",
+                bpm = 100f,
+                energy = 0.52f,
+                brightness = 0.50f,
+                punch = 0.52f
+            )
+        }
+        val pool = listOf(cornfieldA, cornfieldB, saaiyaanOfficial, saaiyaanPlain) + fillers
+
+        val presetQueue = VibeQueueEngine.buildPresetQueue(
+            preset = VibePreset.GROOVE,
+            pool = pool,
+            maxTracks = 35
+        )
+        assertTrue(
+            presetQueue.count { it == "cornA" || it == "cornB" } <= 1,
+            "Duplicate Cornfield Chase copies both appeared: $presetQueue"
+        )
+        assertTrue(
+            presetQueue.count { it == "saaiOfficial" || it == "saaiPlain" } <= 1,
+            "Duplicate Saaiyaan copies both appeared: $presetQueue"
+        )
+
+        val seedQueue = VibeQueueEngine.buildSeedQueue(
+            seed = saaiyaanPlain,
+            pool = pool,
+            maxTracks = 35
+        )
+        assertEquals("saaiPlain", seedQueue.first())
+        assertTrue(
+            "saaiOfficial" !in seedQueue,
+            "Seed title duplicate should be dropped from seed queue: $seedQueue"
+        )
+        assertTrue(
+            seedQueue.count { it == "cornA" || it == "cornB" } <= 1,
+            "Duplicate Cornfield Chase copies both appeared in seed queue: $seedQueue"
+        )
+
+        val otherSeedQueue = VibeQueueEngine.buildSeedQueue(
+            seed = cornfieldB,
+            pool = pool,
+            maxTracks = 35
+        )
+        assertEquals("cornB", otherSeedQueue.first())
+        assertTrue(
+            "cornA" !in otherSeedQueue,
+            "Seed id must win over duplicate title in seed queue: $otherSeedQueue"
+        )
+        assertTrue(
+            otherSeedQueue.count { it == "saaiOfficial" || it == "saaiPlain" } <= 1,
+            "Duplicate Saaiyaan copies both appeared in seed queue: $otherSeedQueue"
+        )
+    }
+
+    @Test
+    fun `deduplication prefers analyzed and cleaner title over messy duplicate`() {
+        val messy = track(
+            id = "saaiMessy",
+            title = "02. y2mate.com - Saaiyaan (Full Video Song) (320 kbps).mp3",
+            bpm = 0f,
+            energy = 0f,
+            brightness = -1f,
+            punch = -1f,
+            analysisVersion = 1
+        )
+        val clean = track(
+            id = "saaiClean",
+            title = "Saaiyaan",
+            bpm = 104f,
+            energy = 0.60f,
+            brightness = 0.55f,
+            punch = 0.60f
+        )
+        val fillers = (0 until 4).map { index ->
+            track(
+                id = "fill$index",
+                title = "Groove Track $index",
+                bpm = 104f,
+                energy = 0.58f,
+                brightness = 0.54f,
+                punch = 0.58f
+            )
+        }
+        val pool = listOf(messy, clean) + fillers
+
+        val queue = VibeQueueEngine.buildPresetQueue(
+            preset = VibePreset.GROOVE,
+            pool = pool,
+            maxTracks = 20
+        )
+        assertTrue("saaiClean" in queue, "Expected analyzed clean duplicate to be kept: $queue")
+        assertTrue("saaiMessy" !in queue, "Expected unanalyzed messy duplicate to be dropped: $queue")
+    }
+
+    @Test
+    fun `library-relative percentile normalization separates clustered raw features`() {
+        val pool = (0 until 30).map { i ->
+            val frac = i / 29f
+            track(
+                id = "t$i",
+                title = "Track $i",
+                bpm = 84f + 50f * frac,
+                energy = 0.62f + 0.20f * frac,
+                brightness = 0.42f + 0.24f * frac,
+                punch = 0.40f + 0.28f * frac
+            )
+        }
+
+        val lateNight = VibeQueueEngine.buildPresetQueue(
+            preset = VibePreset.LATE_NIGHT,
+            pool = pool,
+            maxTracks = 12
+        )
+        val peak = VibeQueueEngine.buildPresetQueue(
+            preset = VibePreset.PEAK,
+            pool = pool,
+            maxTracks = 12
+        )
+
+        assertEquals(12, lateNight.size)
+        assertEquals(12, peak.size)
+        assertTrue(
+            lateNight.intersect(peak.toSet()).isEmpty(),
+            "Expected Late Night and Peak queues to be disjoint: late=$lateNight peak=$peak"
+        )
+        assertTrue(
+            lateNight.all { it.removePrefix("t").toInt() < 15 },
+            "Expected Late Night to pick lower half of clustered library: $lateNight"
+        )
+        assertTrue(
+            peak.all { it.removePrefix("t").toInt() >= 15 },
+            "Expected Peak to pick upper half of clustered library: $peak"
         )
     }
 }

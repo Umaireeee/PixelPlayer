@@ -16,7 +16,7 @@ import timber.log.Timber
 
 /**
  * PCM captured from a single local track, already downmixed to mono and decimated to ~11025 Hz.
- * For long tracks this holds a capped 18-second analysis window starting around 35% into the
+ * For long tracks this holds a capped 22-second analysis window starting around 42% into the
  * track; [sampleRate] is always the exact post-decimation rate and [durationMs] still reports
  * the full track duration when it is known.
  */
@@ -438,9 +438,9 @@ class AndroidPcmDecoder @Inject constructor(
         const val TAG = "AndroidPcmDecoder"
         const val TARGET_ANALYSIS_SAMPLE_RATE = 11_025
         const val DEFAULT_SAMPLE_RATE = 44_100
-        const val ANALYSIS_WINDOW_MS = 18L * 1000L
+        const val ANALYSIS_WINDOW_MS = 22L * 1000L
         const val SHORT_TRACK_MAX_DURATION_US = 25_000_000L
-        const val SEEK_FRACTION_NUMERATOR = 35L
+        const val SEEK_FRACTION_NUMERATOR = 42L
         const val SEEK_FRACTION_DENOMINATOR = 100L
         const val WALL_CLOCK_CAP_NS = 6_000_000_000L
         const val DEQUEUE_TIMEOUT_US = 10_000L

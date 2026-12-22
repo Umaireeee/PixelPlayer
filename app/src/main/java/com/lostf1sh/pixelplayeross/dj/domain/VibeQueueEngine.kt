@@ -102,6 +102,7 @@ object VibeQueueEngine {
     private const val VIBE_BIAS_WEIGHT = 0.38f
 
     private const val NULL_KEY_COST = 0.30f
+    private const val CANONICAL_TITLE_MIN_LENGTH = 4
 
     /**
      * Builds a mood-matched queue anchored on [seed]. The seed is always first.
@@ -115,10 +116,15 @@ object VibeQueueEngine {
     ): List<String> {
         if (maxTracks <= 0 || seed.songId.isBlank()) return emptyList()
 
-        val others = pool.asSequence()
-            .filter { it.songId.isNotBlank() && it.songId != seed.songId }
-            .distinctBy { it.songId }
-            .toList()
+        val seedTitleKey = canonicalTitleKey(seed.title)
+            ?.takeIf { it.length >= CANONICAL_TITLE_MIN_LENGTH }
+        val others = deduplicateByCanonicalTitle(
+            candidates = pool.asSequence()
+                .filter { it.songId.isNotBlank() && it.songId != seed.songId }
+                .distinctBy { it.songId }
+                .toList(),
+            seedTitleKey = seedTitleKey
+        )
         val analyzed = others.filter { it.isAnalyzed() }
 
         if (analyzed.isEmpty()) {
@@ -131,9 +137,10 @@ object VibeQueueEngine {
             return fallback
         }
 
-        val selected = selectForSeed(seed, analyzed, maxTracks - 1)
-        val ordered = orderSmoothly(seed, selected) { candidate ->
-            seedCost(seed, candidate)
+        val normalizer = FeatureNormalizer(if (seed.isAnalyzed()) analyzed + seed else analyzed)
+        val selected = selectForSeed(seed, analyzed, maxTracks - 1, normalizer)
+        val ordered = orderSmoothly(seed, selected, normalizer) { candidate ->
+            seedCost(seed, candidate, normalizer)
         }
         return ordered.take(maxTracks).map { it.songId }
     }
@@ -151,10 +158,13 @@ object VibeQueueEngine {
     ): List<String> {
         if (maxTracks <= 0) return emptyList()
 
-        val distinct = pool.asSequence()
-            .filter { it.songId.isNotBlank() }
-            .distinctBy { it.songId }
-            .toList()
+        val distinct = deduplicateByCanonicalTitle(
+            candidates = pool.asSequence()
+                .filter { it.songId.isNotBlank() }
+                .distinctBy { it.songId }
+                .toList(),
+            seedTitleKey = null
+        )
         if (distinct.isEmpty()) return emptyList()
 
         val analyzed = distinct.filter { it.isAnalyzed() }
@@ -162,17 +172,18 @@ object VibeQueueEngine {
             return distinct.take(maxTracks).map { it.songId }
         }
 
-        val selected = selectForPreset(preset, analyzed, maxTracks)
+        val normalizer = FeatureNormalizer(analyzed)
+        val selected = selectForPreset(preset, analyzed, maxTracks, normalizer)
         if (selected.isEmpty()) return emptyList()
         val ordered = if (selectionSeed == 0L) {
-            orderSmoothly(selected.first(), selected.drop(1)) { candidate ->
-                presetCost(preset, candidate)
+            orderSmoothly(selected.first(), selected.drop(1), normalizer) { candidate ->
+                presetCost(preset, candidate, normalizer)
             }
         } else {
             val random = Random(selectionSeed)
             val topCandidates = selected
                 .sortedWith(
-                    compareBy<TrackVibeCandidate> { presetCost(preset, it) }
+                    compareBy<TrackVibeCandidate> { presetCost(preset, it, normalizer) }
                         .thenBy { it.songId }
                 )
                 .take(minOf(OPENER_CANDIDATE_LIMIT, selected.size))
@@ -180,17 +191,84 @@ object VibeQueueEngine {
             val openerPool = if (withoutExcluded.isNotEmpty()) withoutExcluded else topCandidates
             val opener = openerPool[random.nextInt(openerPool.size)]
             val rest = selected.filter { it.songId != opener.songId }
-            orderSmoothly(opener, rest, selectionSeed) { candidate ->
-                presetCost(preset, candidate)
+            orderSmoothly(opener, rest, normalizer, selectionSeed) { candidate ->
+                presetCost(preset, candidate, normalizer)
             }
         }
         return ordered.take(maxTracks).map { it.songId }
     }
 
+    /**
+     * Canonicalizes a title for duplicate detection: lowercases, strips track-number and
+     * download-site prefixes, file extensions and common bracketed suffixes, then keeps only
+     * alphanumeric characters.
+     */
+    fun canonicalTitleKey(title: String): String? {
+        var value = title.trim().lowercase()
+        if (value.isEmpty()) return null
+        var previous: String
+        do {
+            previous = value
+            value = value.replace(TRACK_NUMBER_PREFIX_REGEX, "")
+            value = value.replace(JUNK_PREFIX_REGEX, "")
+            value = value.replace(FILE_EXTENSION_REGEX, "")
+            value = value.replace(BRACKET_SUFFIX_REGEX, " ")
+            value = value.trim()
+        } while (value != previous)
+        val collapsed = value.replace(NON_ALPHANUMERIC_REGEX, "")
+        return collapsed.ifEmpty { null }
+    }
+
+    private fun deduplicateByCanonicalTitle(
+        candidates: List<TrackVibeCandidate>,
+        seedTitleKey: String?
+    ): List<TrackVibeCandidate> {
+        val bestByKey = HashMap<String, TrackVibeCandidate>()
+        for (candidate in candidates) {
+            val key = canonicalTitleKey(candidate.title)
+                ?.takeIf { it.length >= CANONICAL_TITLE_MIN_LENGTH }
+                ?: continue
+            if (key == seedTitleKey) continue
+            val current = bestByKey[key]
+            if (current == null || isBetterDuplicate(candidate, current)) {
+                bestByKey[key] = candidate
+            }
+        }
+        val emittedKeys = HashSet<String>()
+        val result = ArrayList<TrackVibeCandidate>(candidates.size)
+        for (candidate in candidates) {
+            val key = canonicalTitleKey(candidate.title)
+                ?.takeIf { it.length >= CANONICAL_TITLE_MIN_LENGTH }
+            if (key == null) {
+                result.add(candidate)
+            } else if (key != seedTitleKey && emittedKeys.add(key)) {
+                result.add(bestByKey.getValue(key))
+            }
+        }
+        return result
+    }
+
+    private fun isBetterDuplicate(
+        candidate: TrackVibeCandidate,
+        incumbent: TrackVibeCandidate
+    ): Boolean {
+        val candidateAnalyzed = candidate.isAnalyzed()
+        val incumbentAnalyzed = incumbent.isAnalyzed()
+        if (candidateAnalyzed != incumbentAnalyzed) return candidateAnalyzed
+        if (candidate.analysisVersion != incumbent.analysisVersion) {
+            return candidate.analysisVersion > incumbent.analysisVersion
+        }
+        val candidateLen = candidate.title.trim().length
+        val incumbentLen = incumbent.title.trim().length
+        if (candidateLen != incumbentLen) return candidateLen < incumbentLen
+        return false
+    }
+
     private fun selectForSeed(
         seed: TrackVibeCandidate,
         candidates: List<TrackVibeCandidate>,
-        count: Int
+        count: Int,
+        normalizer: FeatureNormalizer
     ): List<TrackVibeCandidate> {
         if (count <= 0) return emptyList()
         val remaining = candidates.toMutableList()
@@ -200,10 +278,12 @@ object VibeQueueEngine {
         while (selected.size < count && remaining.isNotEmpty()) {
             val eligible = eligibleWithCooldown(remaining, recentArtists(history))
             val best = eligible.minWithOrNull(
-                compareBy<TrackVibeCandidate> { seedCost(seed, it) }
+                compareBy<TrackVibeCandidate> { seedCost(seed, it, normalizer) }
                     .thenBy { it.songId }
             ) ?: break
-            if (selected.size + 1 >= MIN_TRACKS && seedCost(seed, best) > SEED_COST_CUTOFF) {
+            if (selected.size + 1 >= MIN_TRACKS &&
+                seedCost(seed, best, normalizer) > SEED_COST_CUTOFF
+            ) {
                 break
             }
             selected.add(best)
@@ -217,7 +297,8 @@ object VibeQueueEngine {
     private fun selectForPreset(
         preset: VibePreset,
         candidates: List<TrackVibeCandidate>,
-        count: Int
+        count: Int,
+        normalizer: FeatureNormalizer
     ): List<TrackVibeCandidate> {
         val remaining = candidates.toMutableList()
         val selected = ArrayList<TrackVibeCandidate>(minOf(count, candidates.size))
@@ -226,10 +307,12 @@ object VibeQueueEngine {
         while (selected.size < count && remaining.isNotEmpty()) {
             val eligible = eligibleWithCooldown(remaining, recentArtists(history))
             val best = eligible.minWithOrNull(
-                compareBy<TrackVibeCandidate> { presetCost(preset, it) }
+                compareBy<TrackVibeCandidate> { presetCost(preset, it, normalizer) }
                     .thenBy { it.songId }
             ) ?: break
-            if (selected.size >= MIN_TRACKS && presetCost(preset, best) > PRESET_COST_CUTOFF) {
+            if (selected.size >= MIN_TRACKS &&
+                presetCost(preset, best, normalizer) > PRESET_COST_CUTOFF
+            ) {
                 break
             }
             selected.add(best)
@@ -248,6 +331,7 @@ object VibeQueueEngine {
     private fun orderSmoothly(
         first: TrackVibeCandidate,
         rest: List<TrackVibeCandidate>,
+        normalizer: FeatureNormalizer,
         selectionSeed: Long = 0L,
         bias: (TrackVibeCandidate) -> Float
     ): List<TrackVibeCandidate> {
@@ -270,7 +354,7 @@ object VibeQueueEngine {
             val last = ordered.last()
             val next = eligible.minWithOrNull(
                 compareBy<TrackVibeCandidate> { candidate ->
-                    SMOOTH_TRANSITION_WEIGHT * transitionCost(last, candidate) +
+                    SMOOTH_TRANSITION_WEIGHT * transitionCost(last, candidate, normalizer) +
                         VIBE_BIAS_WEIGHT * bias(candidate) +
                         (jitterBySongId[candidate.songId] ?: 0f)
                 }.thenBy { it.songId }
@@ -322,10 +406,14 @@ object VibeQueueEngine {
     }
 
     /** Lower cost = closer match. Blends energy, brightness, punch, harmony and tempo. */
-    private fun seedCost(seed: TrackVibeCandidate, candidate: TrackVibeCandidate): Float {
-        val energyDist = abs(sanitizeUnit(seed.energy) - sanitizeUnit(candidate.energy))
-        val brightnessDist = abs(sanitizeTexture(seed.brightness) - sanitizeTexture(candidate.brightness))
-        val punchDist = abs(sanitizeTexture(seed.punch) - sanitizeTexture(candidate.punch))
+    private fun seedCost(
+        seed: TrackVibeCandidate,
+        candidate: TrackVibeCandidate,
+        normalizer: FeatureNormalizer
+    ): Float {
+        val energyDist = abs(normalizer.energy(seed) - normalizer.energy(candidate))
+        val brightnessDist = abs(normalizer.brightness(seed) - normalizer.brightness(candidate))
+        val punchDist = abs(normalizer.punch(seed) - normalizer.punch(candidate))
         val keyCost = harmonicCost(seed.camelotKey, candidate.camelotKey)
         val allowHalfDoubleTime =
             energyDist <= 0.20f && brightnessDist <= 0.22f && punchDist <= 0.22f
@@ -346,10 +434,14 @@ object VibeQueueEngine {
     }
 
     /** Lower cost = closer match to the preset's target energy/brightness/punch/BPM envelope. */
-    private fun presetCost(preset: VibePreset, candidate: TrackVibeCandidate): Float {
-        val energy = sanitizeUnit(candidate.energy)
-        val brightness = sanitizeTexture(candidate.brightness)
-        val punch = sanitizeTexture(candidate.punch)
+    private fun presetCost(
+        preset: VibePreset,
+        candidate: TrackVibeCandidate,
+        normalizer: FeatureNormalizer
+    ): Float {
+        val energy = normalizer.energy(candidate)
+        val brightness = normalizer.brightness(candidate)
+        val punch = normalizer.punch(candidate)
         val energyDist = abs(energy - preset.targetEnergy)
         val brightnessDist = abs(brightness - preset.targetBrightness)
         val punchDist = abs(punch - preset.targetPunch)
@@ -401,10 +493,14 @@ object VibeQueueEngine {
     }
 
     /** Lower cost = smoother blend from [from] into [to]. */
-    private fun transitionCost(from: TrackVibeCandidate, to: TrackVibeCandidate): Float {
-        val energyDist = abs(sanitizeUnit(from.energy) - sanitizeUnit(to.energy))
-        val brightnessDist = abs(sanitizeTexture(from.brightness) - sanitizeTexture(to.brightness))
-        val punchDist = abs(sanitizeTexture(from.punch) - sanitizeTexture(to.punch))
+    private fun transitionCost(
+        from: TrackVibeCandidate,
+        to: TrackVibeCandidate,
+        normalizer: FeatureNormalizer
+    ): Float {
+        val energyDist = abs(normalizer.energy(from) - normalizer.energy(to))
+        val brightnessDist = abs(normalizer.brightness(from) - normalizer.brightness(to))
+        val punchDist = abs(normalizer.punch(from) - normalizer.punch(to))
         val allowHalfDoubleTime =
             energyDist <= 0.20f && brightnessDist <= 0.22f && punchDist <= 0.22f
         val tempoCost = CamelotWheel.normalizedBpmCost(
@@ -419,6 +515,80 @@ object VibeQueueEngine {
             0.24f * energyDist +
             0.16f * brightnessDist +
             0.16f * punchDist
+    }
+
+    /**
+     * Blends each raw feature with its percentile rank inside the analyzed library once the pool
+     * is large enough for percentile estimates to be meaningful. Small pools use raw values so
+     * absolute vibe targets and deterministic unit tests stay stable.
+     */
+    private class FeatureNormalizer(analyzed: List<TrackVibeCandidate>) {
+        private companion object {
+            const val MIN_LIBRARY_POOL_SIZE = 25
+            const val PERCENTILE_WEIGHT = 0.65f
+            const val RAW_WEIGHT = 0.35f
+        }
+
+        private val enabled = analyzed.size >= MIN_LIBRARY_POOL_SIZE
+        private val sortedEnergy: FloatArray
+        private val sortedBrightness: FloatArray
+        private val sortedPunch: FloatArray
+
+        init {
+            if (enabled) {
+                sortedEnergy = FloatArray(analyzed.size) { safeUnit(analyzed[it].energy) }
+                    .also { it.sort() }
+                sortedBrightness = FloatArray(analyzed.size) { safeTexture(analyzed[it].brightness) }
+                    .also { it.sort() }
+                sortedPunch = FloatArray(analyzed.size) { safeTexture(analyzed[it].punch) }
+                    .also { it.sort() }
+            } else {
+                sortedEnergy = FloatArray(0)
+                sortedBrightness = FloatArray(0)
+                sortedPunch = FloatArray(0)
+            }
+        }
+
+        fun energy(candidate: TrackVibeCandidate): Float =
+            blend(safeUnit(candidate.energy), sortedEnergy)
+
+        fun brightness(candidate: TrackVibeCandidate): Float =
+            blend(safeTexture(candidate.brightness), sortedBrightness)
+
+        fun punch(candidate: TrackVibeCandidate): Float =
+            blend(safeTexture(candidate.punch), sortedPunch)
+
+        private fun blend(rawValue: Float, sorted: FloatArray): Float {
+            if (!enabled) return rawValue
+            val rank = percentileRank(rawValue, sorted)
+            return (PERCENTILE_WEIGHT * rank + RAW_WEIGHT * rawValue).coerceIn(0f, 1f)
+        }
+
+        private fun percentileRank(value: Float, sorted: FloatArray): Float {
+            if (sorted.isEmpty()) return 0f
+            var lo = 0
+            var hi = sorted.size
+            while (lo < hi) {
+                val mid = (lo + hi) ushr 1
+                if (sorted[mid] < value) lo = mid + 1 else hi = mid
+            }
+            val firstEqual = lo
+            lo = 0
+            hi = sorted.size
+            while (lo < hi) {
+                val mid = (lo + hi) ushr 1
+                if (sorted[mid] <= value) lo = mid + 1 else hi = mid
+            }
+            val afterEqual = lo
+            val equalCount = afterEqual - firstEqual
+            return ((firstEqual + 0.5f * equalCount) / sorted.size).coerceIn(0f, 1f)
+        }
+
+        private fun safeUnit(value: Float): Float =
+            if (value.isFinite()) value.coerceIn(0f, 1f) else 0f
+
+        private fun safeTexture(value: Float): Float =
+            if (value.isFinite() && value >= 0f) value.coerceIn(0f, 1f) else 0f
     }
 
     private fun harmonicCost(from: CamelotKey?, to: CamelotKey?): Float {
@@ -446,4 +616,11 @@ object VibeQueueEngine {
 
     private const val ORDER_JITTER_SEED_SALT = 0x5DEECE66DL
     private val WHITESPACE_REGEX = Regex("\\s+")
+    private val TRACK_NUMBER_PREFIX_REGEX = Regex("""^\d+\s*[.\-_]\s*""")
+    private val JUNK_PREFIX_REGEX = Regex("""^(?:y2mate\.com|www\.[a-z0-9.-]+\.com)\s*-\s*""")
+    private val FILE_EXTENSION_REGEX = Regex("""\.(?:mp3|wav|m4a|flac|ogg|opus|aac|webm)$""")
+    private val BRACKET_SUFFIX_REGEX = Regex(
+        """\s*[\(\[][^)\]]*(?:official|video|audio|lyrics?|visuali[sz]er|remaster\w*|hd|hq|4k|mv|full\s*(?:song|video|audio)|\d+\s*kbps|mp3)[^)\]]*[\)\]]"""
+    )
+    private val NON_ALPHANUMERIC_REGEX = Regex("[^a-z0-9]+")
 }
