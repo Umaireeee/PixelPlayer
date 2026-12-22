@@ -21,6 +21,7 @@ import com.lostf1sh.pixelplayeross.data.playlist.SmartPlaylistBuilder
 import com.lostf1sh.pixelplayeross.data.preferences.PlaylistPreferencesRepository
 import com.lostf1sh.pixelplayeross.data.repository.MusicRepository
 import com.lostf1sh.pixelplayeross.dj.data.analysis.DjAnalysisRepository
+import com.lostf1sh.pixelplayeross.dj.data.analysis.DjScanState
 import com.lostf1sh.pixelplayeross.dj.domain.SmartReorderConfig
 import com.lostf1sh.pixelplayeross.dj.domain.SmartReorderEngine
 import com.lostf1sh.pixelplayeross.dj.domain.TrackAudioProfile
@@ -120,6 +121,10 @@ class PlaylistViewModel @Inject constructor(
         .observeProfiles()
         .map { profiles -> profiles.associateBy { it.songId } }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
+
+    val djScanState: StateFlow<DjScanState> = djAnalysisRepository
+        .observeScanState()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, DjScanState())
 
     private val _playlistCreationEvent = MutableSharedFlow<Boolean>(
         extraBufferCapacity = 1,
@@ -837,8 +842,21 @@ class PlaylistViewModel @Inject constructor(
         }
     }
 
-    fun triggerDjAnalysisScan() {
-        djAnalysisRepository.triggerBackgroundScan()
+    fun triggerDjAnalysisScan(playlistId: String) {
+        val state = _uiState.value
+        if (state.currentPlaylistDetails?.id != playlistId) return
+        val profiles = djProfiles.value
+        val songIds = state.currentPlaylistSongs
+            .filter { song ->
+                val profile = profiles[song.id]
+                profile == null ||
+                    !profile.bpm.isFinite() ||
+                    profile.bpm <= 0f ||
+                    profile.camelotKey == null
+            }
+            .map { it.id }
+        if (songIds.isEmpty()) return
+        djAnalysisRepository.triggerBackgroundScan(songIds)
     }
 
     fun smartReorderPlaylist(playlistId: String, config: SmartReorderConfig, anchorFirst: Boolean) {

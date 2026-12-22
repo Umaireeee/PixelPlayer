@@ -227,6 +227,7 @@ fun PlaylistDetailScreen(
 ) {
     val uiState by playlistViewModel.uiState.collectAsStateWithLifecycle()
     val djProfiles by playlistViewModel.djProfiles.collectAsStateWithLifecycle()
+    val djScanState by playlistViewModel.djScanState.collectAsStateWithLifecycle()
     val playbackHighlightState = playerViewModel.playbackHighlightState.collectAsStateWithLifecycle()
     val hasCurrentSong by playerViewModel.hasCurrentSongState.collectAsStateWithLifecycle()
     val selection = remember(playlistId) { DetailSongSelection<Pair<Int, String>>() }
@@ -1348,8 +1349,9 @@ fun PlaylistDetailScreen(
         SmartReorderBottomSheet(
             songs = songsInPlaylist,
             profiles = djProfiles,
+            scanState = djScanState,
             onDismiss = { showSmartReorderSheet = false },
-            onScanUnanalyzed = { playlistViewModel.triggerDjAnalysisScan() },
+            onScanUnanalyzed = { playlistViewModel.triggerDjAnalysisScan(playlist.id) },
             onApply = { config, anchorFirst ->
                 playlistViewModel.smartReorderPlaylist(playlist.id, config, anchorFirst)
                 showSmartReorderSheet = false

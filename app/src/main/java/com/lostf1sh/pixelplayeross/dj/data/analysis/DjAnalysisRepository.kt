@@ -1,6 +1,7 @@
 package com.lostf1sh.pixelplayeross.dj.data.analysis
 
 import android.content.Context
+import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import com.lostf1sh.pixelplayeross.data.model.Song
 import com.lostf1sh.pixelplayeross.data.repository.MusicRepository
@@ -15,8 +16,24 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
+import timber.log.Timber
+
+enum class DjScanStatus { IDLE, ENQUEUED, RUNNING, SUCCEEDED, FAILED }
+
+data class DjScanState(
+    val status: DjScanStatus = DjScanStatus.IDLE,
+    val done: Int = 0,
+    val total: Int = 0,
+    val errorMessage: String? = null
+) {
+    val isActive: Boolean
+        get() = status == DjScanStatus.ENQUEUED || status == DjScanStatus.RUNNING
+}
 
 /**
  * Single entry point for cached track analysis profiles, on-demand analysis, and the
@@ -30,6 +47,8 @@ class DjAnalysisRepository @Inject constructor(
     private val pcmTrackAnalyzer: PcmTrackAnalyzer,
     @ApplicationContext private val context: Context
 ) {
+
+    private val workManager: WorkManager by lazy { WorkManager.getInstance(context) }
 
     fun observeProfiles(): Flow<List<TrackAudioProfile>> {
         return trackAnalysisDao.observeAll().map { entities ->
@@ -49,7 +68,15 @@ class DjAnalysisRepository @Inject constructor(
         durationMs: Long
     ): TrackAudioProfile? = withContext(Dispatchers.Default) {
         if (songId.isBlank() || uriOrPath.isBlank()) return@withContext null
-        val decoded = pcmDecoder.decode(uriOrPath) ?: return@withContext null
+        val decoded = pcmDecoder.decode(uriOrPath)
+        if (decoded == null) {
+            Timber.tag(TAG).w(
+                "DJ analysis skipped song %s: decoder returned no PCM (%s)",
+                songId,
+                uriOrPath
+            )
+            return@withContext null
+        }
         val effectiveDurationMs = if (durationMs > 0L) durationMs else decoded.durationMs
         val analysis = pcmTrackAnalyzer.analyze(
             monoPcm = decoded.samples,
@@ -82,8 +109,47 @@ class DjAnalysisRepository @Inject constructor(
         entity.toDomainProfile()
     }
 
-    fun triggerBackgroundScan() {
-        TrackAnalysisWorker.enqueue(WorkManager.getInstance(context))
+    fun triggerBackgroundScan(songIds: Collection<String> = emptyList()) {
+        try {
+            TrackAnalysisWorker.enqueue(workManager, songIds)
+        } catch (t: Throwable) {
+            Timber.tag(TAG).e(t, "Failed to enqueue DJ track analysis scan")
+        }
+    }
+
+    fun observeScanState(): Flow<DjScanState> = flow {
+        val upstream = withContext(Dispatchers.IO) {
+            workManager.getWorkInfosForUniqueWorkFlow(TrackAnalysisWorker.UNIQUE_WORK_NAME)
+        }
+        emitAll(upstream)
+    }.map(::toScanState).distinctUntilChanged()
+
+    private fun toScanState(workInfos: List<WorkInfo>): DjScanState {
+        val latest = workInfos.maxByOrNull { it.generation } ?: return DjScanState()
+        val done = latest.progress.getInt(TrackAnalysisWorker.PROGRESS_DONE, 0)
+        val total = latest.progress.getInt(TrackAnalysisWorker.PROGRESS_TOTAL, 0)
+        return when (latest.state) {
+            WorkInfo.State.ENQUEUED -> DjScanState(
+                status = DjScanStatus.ENQUEUED,
+                done = done,
+                total = total
+            )
+            WorkInfo.State.RUNNING -> DjScanState(
+                status = DjScanStatus.RUNNING,
+                done = done,
+                total = total
+            )
+            WorkInfo.State.FAILED -> DjScanState(
+                status = DjScanStatus.FAILED,
+                errorMessage = latest.outputData.getString(TrackAnalysisWorker.ERROR_MESSAGE)
+            )
+            WorkInfo.State.SUCCEEDED -> DjScanState(
+                status = DjScanStatus.SUCCEEDED,
+                done = done,
+                total = total
+            )
+            else -> DjScanState()
+        }
     }
 
     suspend fun saveManualBpmOrKeyOverride(
@@ -186,5 +252,6 @@ class DjAnalysisRepository @Inject constructor(
 
     private companion object {
         const val DEFAULT_LUFS = -14f
+        const val TAG = "DjAnalysisRepository"
     }
 }

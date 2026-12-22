@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.RadioButton
@@ -31,6 +32,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.lostf1sh.pixelplayeross.data.model.Song
+import com.lostf1sh.pixelplayeross.dj.data.analysis.DjScanState
+import com.lostf1sh.pixelplayeross.dj.data.analysis.DjScanStatus
 import com.lostf1sh.pixelplayeross.dj.domain.FlowMode
 import com.lostf1sh.pixelplayeross.dj.domain.SmartReorderConfig
 import com.lostf1sh.pixelplayeross.dj.domain.TrackAudioProfile
@@ -72,6 +75,7 @@ private val ScanBannerContent = Color(0xFF6D4C00)
 fun SmartReorderBottomSheet(
     songs: List<Song>,
     profiles: Map<String, TrackAudioProfile>,
+    scanState: DjScanState = DjScanState(),
     onDismiss: () -> Unit,
     onScanUnanalyzed: () -> Unit,
     onApply: (SmartReorderConfig, Boolean) -> Unit
@@ -130,15 +134,55 @@ fun SmartReorderBottomSheet(
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold
                         )
-                        Text(
-                            text = "Scan unanalyzed tracks to unlock accurate mixing.",
-                            style = MaterialTheme.typography.bodySmall
-                        )
+                        when {
+                            scanState.isActive -> {
+                                val done = scanState.done.coerceIn(0, scanState.total.coerceAtLeast(0))
+                                Text(
+                                    text = if (scanState.total > 0) {
+                                        "Scanning tracks… ($done/${scanState.total})"
+                                    } else {
+                                        "Scanning tracks…"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                if (scanState.total > 0) {
+                                    LinearProgressIndicator(
+                                        progress = {
+                                            (done.toFloat() / scanState.total.toFloat())
+                                                .coerceIn(0f, 1f)
+                                        },
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                } else {
+                                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                }
+                            }
+                            scanState.status == DjScanStatus.FAILED -> {
+                                val error = scanState.errorMessage
+                                    ?.trim()
+                                    ?.takeIf { it.isNotEmpty() }
+                                    ?.take(140)
+                                    ?: "Scan failed. Try again."
+                                Text(
+                                    text = "Scan failed: $error",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            }
+                            else -> {
+                                Text(
+                                    text = "Scan unanalyzed tracks to unlock accurate mixing.",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
+                        }
                         TextButton(
                             onClick = onScanUnanalyzed,
+                            enabled = !scanState.isActive,
                             modifier = Modifier.align(Alignment.End)
                         ) {
-                            Text("Scan Unanalyzed Tracks")
+                            Text(if (scanState.isActive) "Scanning…" else "Scan Unanalyzed Tracks")
                         }
                     }
                 }

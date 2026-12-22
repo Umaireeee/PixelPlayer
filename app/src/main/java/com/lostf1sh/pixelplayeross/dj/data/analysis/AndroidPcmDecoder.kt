@@ -14,6 +14,7 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.math.ceil
 import kotlin.math.min
+import timber.log.Timber
 
 /**
  * PCM captured from a single local track, already downmixed to mono and decimated to <= 22050 Hz.
@@ -42,11 +43,18 @@ class AndroidPcmDecoder @Inject constructor(
             if (!openExtractor(extractor, uriOrPath)) return null
 
             val trackIndex = findAudioTrack(extractor)
-            if (trackIndex < 0) return null
+            if (trackIndex < 0) {
+                Timber.tag(TAG).w("No audio track found in %s", uriOrPath)
+                return null
+            }
             extractor.selectTrack(trackIndex)
 
             val inputFormat = extractor.getTrackFormat(trackIndex)
-            val mime = inputFormat.getString(MediaFormat.KEY_MIME) ?: return null
+            val mime = inputFormat.getString(MediaFormat.KEY_MIME)
+            if (mime.isNullOrBlank()) {
+                Timber.tag(TAG).w("Audio track has no MIME type in %s", uriOrPath)
+                return null
+            }
 
             var sourceSampleRate = inputFormat.intOrDefault(
                 MediaFormat.KEY_SAMPLE_RATE,
@@ -197,7 +205,10 @@ class AndroidPcmDecoder @Inject constructor(
                 }
             }
 
-            if (accumulator.size == 0) return null
+            if (accumulator.size == 0) {
+                Timber.tag(TAG).w("Decoder produced no PCM samples for %s", uriOrPath)
+                return null
+            }
             val samples = accumulator.toArray()
             val decodedDurationMs = (samples.size.toLong() * 1000L / outputSampleRate)
                 .coerceAtMost(MAX_DURATION_MS)
@@ -206,7 +217,8 @@ class AndroidPcmDecoder @Inject constructor(
                 sampleRate = outputSampleRate,
                 durationMs = decodedDurationMs
             )
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            Timber.tag(TAG).e(t, "PCM decode failed for %s", uriOrPath)
             return null
         } finally {
             codec?.let { activeCodec ->
@@ -218,7 +230,7 @@ class AndroidPcmDecoder @Inject constructor(
     }
 
     private fun openExtractor(extractor: MediaExtractor, uriOrPath: String): Boolean {
-        return runCatching {
+        return try {
             when {
                 uriOrPath.startsWith("content://") ||
                     uriOrPath.startsWith("android.resource://") -> {
@@ -227,7 +239,10 @@ class AndroidPcmDecoder @Inject constructor(
 
                 uriOrPath.startsWith("file://") -> {
                     val path = Uri.parse(uriOrPath).path
-                    if (path.isNullOrBlank()) return@runCatching false
+                    if (path.isNullOrBlank()) {
+                        Timber.tag(TAG).w("Blank file URI: %s", uriOrPath)
+                        return false
+                    }
                     extractor.setDataSource(path)
                 }
 
@@ -244,13 +259,17 @@ class AndroidPcmDecoder @Inject constructor(
                         if (uri.scheme != null) {
                             extractor.setDataSource(context, uri, null)
                         } else {
-                            return@runCatching false
+                            Timber.tag(TAG).w("Audio file not found or unreadable: %s", uriOrPath)
+                            return false
                         }
                     }
                 }
             }
             true
-        }.getOrDefault(false)
+        } catch (t: Throwable) {
+            Timber.tag(TAG).e(t, "Failed to open audio source: %s", uriOrPath)
+            false
+        }
     }
 
     private fun findAudioTrack(extractor: MediaExtractor): Int {
@@ -376,6 +395,7 @@ class AndroidPcmDecoder @Inject constructor(
     }
 
     private companion object {
+        const val TAG = "AndroidPcmDecoder"
         const val MAX_OUTPUT_SAMPLE_RATE = 22_050
         const val DEFAULT_SAMPLE_RATE = 44_100
         const val MAX_DURATION_MS = 4L * 60L * 1000L
