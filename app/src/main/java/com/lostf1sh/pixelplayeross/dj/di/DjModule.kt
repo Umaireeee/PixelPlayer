@@ -7,6 +7,7 @@ import com.lostf1sh.pixelplayeross.dj.data.db.DeviceMixProfileDao
 import com.lostf1sh.pixelplayeross.dj.data.db.DiscoveryFeedbackDao
 import com.lostf1sh.pixelplayeross.dj.data.db.DjDatabase
 import com.lostf1sh.pixelplayeross.dj.data.db.TrackAnalysisDao
+import com.lostf1sh.pixelplayeross.dj.data.db.TrackSemanticDao
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
@@ -26,7 +27,7 @@ object DjModule {
             DjDatabase::class.java,
             DjDatabase.DB_NAME
         )
-            .addMigrations(DjDatabase.MIGRATION_1_2)
+            .addMigrations(DjDatabase.MIGRATION_1_2, DjDatabase.MIGRATION_2_3)
             .build()
     }
 
@@ -52,5 +53,11 @@ object DjModule {
     @Provides
     fun provideDeviceMixProfileDao(database: DjDatabase): DeviceMixProfileDao {
         return database.deviceMixProfileDao()
+    }
+
+    @Singleton
+    @Provides
+    fun provideTrackSemanticDao(database: DjDatabase): TrackSemanticDao {
+        return database.trackSemanticDao()
     }
 }

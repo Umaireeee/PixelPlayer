@@ -68,3 +68,27 @@ interface DeviceMixProfileDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: DeviceMixProfileEntity)
 }
+
+@Dao
+interface TrackSemanticDao {
+    @Query("SELECT * FROM track_semantic_profiles")
+    fun observeAll(): Flow<List<TrackSemanticEntity>>
+
+    @Query("SELECT COUNT(*) FROM track_semantic_profiles WHERE semanticVersion >= :minVersion")
+    fun observeFreshCount(minVersion: Int): Flow<Int>
+
+    @Query("SELECT * FROM track_semantic_profiles WHERE songId IN (:ids)")
+    suspend fun getBySongIds(ids: List<String>): List<TrackSemanticEntity>
+
+    @Query("SELECT * FROM track_semantic_profiles WHERE songId = :id LIMIT 1")
+    suspend fun getBySongId(id: String): TrackSemanticEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: TrackSemanticEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(entities: List<TrackSemanticEntity>)
+
+    @Query("DELETE FROM track_semantic_profiles")
+    suspend fun deleteAll()
+}

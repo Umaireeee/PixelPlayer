@@ -5,7 +5,9 @@ import androidx.room.Entity
 import androidx.room.PrimaryKey
 import com.lostf1sh.pixelplayeross.dj.domain.CamelotKey
 import com.lostf1sh.pixelplayeross.dj.domain.DJ_ANALYSIS_VERSION
+import com.lostf1sh.pixelplayeross.dj.domain.DJ_SEMANTIC_VERSION
 import com.lostf1sh.pixelplayeross.dj.domain.TrackAudioProfile
+import com.lostf1sh.pixelplayeross.dj.domain.TrackSemanticProfile
 
 @Entity(tableName = "track_analysis")
 data class TrackAnalysisEntity(
@@ -110,3 +112,59 @@ data class DeviceMixProfileEntity(
     val beatMatchEnabled: Boolean,
     val targetLufs: Float
 )
+
+@Entity(tableName = "track_semantic_profiles")
+data class TrackSemanticEntity(
+    @PrimaryKey val songId: String,
+    val metadataHash: String,
+    val cleanTitle: String,
+    val cleanArtist: String,
+    val language: String,
+    val genre: String,
+    val subgenre: String,
+    val moodTagsCsv: String,
+    @ColumnInfo(defaultValue = "1")
+    val isMusicTrack: Boolean = true,
+    @ColumnInfo(defaultValue = "0.5")
+    val lateNightScore: Float = 0.5f,
+    @ColumnInfo(defaultValue = "0.5")
+    val focusScore: Float = 0.5f,
+    @ColumnInfo(defaultValue = "0.5")
+    val grooveScore: Float = 0.5f,
+    @ColumnInfo(defaultValue = "0.5")
+    val peakScore: Float = 0.5f,
+    @ColumnInfo(defaultValue = "1")
+    val semanticVersion: Int = DJ_SEMANTIC_VERSION,
+    @ColumnInfo(defaultValue = "0")
+    val enrichedAtMs: Long = 0L
+) {
+    val needsRefresh: Boolean
+        get() = semanticVersion < DJ_SEMANTIC_VERSION ||
+            !lateNightScore.isFinite() ||
+            !focusScore.isFinite() ||
+            !grooveScore.isFinite() ||
+            !peakScore.isFinite()
+
+    fun toDomain(): TrackSemanticProfile = TrackSemanticProfile(
+        songId = songId,
+        cleanTitle = cleanTitle,
+        cleanArtist = cleanArtist,
+        language = language,
+        genre = genre,
+        subgenre = subgenre,
+        moodTags = moodTagsCsv.split(',')
+            .map { it.trim().lowercase() }
+            .filter { it.isNotEmpty() },
+        isMusicTrack = isMusicTrack,
+        lateNightScore = clampScore(lateNightScore),
+        focusScore = clampScore(focusScore),
+        grooveScore = clampScore(grooveScore),
+        peakScore = clampScore(peakScore),
+        semanticVersion = semanticVersion
+    )
+
+    companion object {
+        private fun clampScore(value: Float): Float =
+            if (value.isFinite()) value.coerceIn(0f, 1f) else 0.5f
+    }
+}

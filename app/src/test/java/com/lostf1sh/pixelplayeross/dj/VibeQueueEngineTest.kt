@@ -23,7 +23,17 @@ class VibeQueueEngineTest {
         brightness: Float = 0.5f,
         punch: Float = 0.5f,
         key: CamelotKey? = key8A,
-        analysisVersion: Int = DJ_ANALYSIS_VERSION
+        analysisVersion: Int = DJ_ANALYSIS_VERSION,
+        hasSemantic: Boolean = false,
+        language: String = "",
+        genre: String = "",
+        subgenre: String = "",
+        moodTags: List<String> = emptyList(),
+        isMusicTrack: Boolean = true,
+        lateNightScore: Float = 0.5f,
+        focusScore: Float = 0.5f,
+        grooveScore: Float = 0.5f,
+        peakScore: Float = 0.5f
     ): TrackVibeCandidate = TrackVibeCandidate(
         songId = id,
         artist = artist,
@@ -33,7 +43,17 @@ class VibeQueueEngineTest {
         energy = energy,
         brightness = brightness,
         punch = punch,
-        analysisVersion = analysisVersion
+        analysisVersion = analysisVersion,
+        hasSemantic = hasSemantic,
+        language = language,
+        genre = genre,
+        subgenre = subgenre,
+        moodTags = moodTags,
+        isMusicTrack = isMusicTrack,
+        lateNightScore = lateNightScore,
+        focusScore = focusScore,
+        grooveScore = grooveScore,
+        peakScore = peakScore
     )
 
     private fun normalizedArtist(value: String): String =
@@ -540,6 +560,158 @@ class VibeQueueEngineTest {
         assertTrue(
             peak.all { it.removePrefix("t").toInt() >= 15 },
             "Expected Peak to pick upper half of clustered library: $peak"
+        )
+    }
+
+    @Test
+    fun `semantic profiles exclude non-music clips and keep stadium rock out of Late Night`() {
+        val stadiumRock = TrackVibeCandidate(
+            songId = "rock",
+            artist = "Queen",
+            title = "We Will Rock You",
+            bpm = 81f,
+            camelotKey = key8A,
+            energy = 0.34f,
+            brightness = 0.28f,
+            punch = 0.34f,
+            hasSemantic = true,
+            language = "English",
+            genre = "Arena Rock",
+            moodTags = listOf("anthemic", "energetic"),
+            isMusicTrack = true,
+            lateNightScore = 0.08f,
+            focusScore = 0.10f,
+            grooveScore = 0.45f,
+            peakScore = 0.88f
+        )
+        val rawClip = TrackVibeCandidate(
+            songId = "clip",
+            artist = "<unknown>",
+            title = "BTRecv03",
+            bpm = 82f,
+            camelotKey = key8A,
+            energy = 0.25f,
+            brightness = 0.25f,
+            punch = 0.25f,
+            hasSemantic = true,
+            isMusicTrack = false,
+            lateNightScore = 0.90f,
+            focusScore = 0.90f
+        )
+        val chillTracks = (0 until 12).map { i ->
+            TrackVibeCandidate(
+                songId = "chill$i",
+                artist = "Chill Artist $i",
+                title = "Chill Song $i",
+                bpm = 82f + (i % 5),
+                camelotKey = key8A,
+                energy = 0.30f,
+                brightness = 0.30f,
+                punch = 0.28f,
+                hasSemantic = true,
+                language = "Urdu",
+                genre = "Indie Acoustic",
+                moodTags = listOf("chill", "melancholic", "late-night"),
+                isMusicTrack = true,
+                lateNightScore = 0.88f,
+                focusScore = 0.65f,
+                grooveScore = 0.30f,
+                peakScore = 0.12f
+            )
+        }
+
+        val queue = VibeQueueEngine.buildPresetQueue(
+            preset = VibePreset.LATE_NIGHT,
+            pool = listOf(stadiumRock, rawClip) + chillTracks,
+            maxTracks = 20
+        )
+
+        assertTrue("rock" !in queue, "Arena rock should stay out of Late Night: $queue")
+        assertTrue("clip" !in queue, "Non-music clip should be filtered out: $queue")
+        assertEquals(12, queue.size)
+    }
+
+    @Test
+    fun `semantic seed matching keeps Hindi-Urdu melancholic tracks together over dance pop`() {
+        val seed = TrackVibeCandidate(
+            songId = "balli",
+            artist = "Talha Anjum",
+            title = "Balli Aur Mein",
+            bpm = 96f,
+            camelotKey = key8A,
+            energy = 0.52f,
+            brightness = 0.45f,
+            punch = 0.48f,
+            hasSemantic = true,
+            language = "Urdu",
+            genre = "Desi Hip-Hop",
+            subgenre = "Melodic Sad Rap",
+            moodTags = listOf("melancholic", "introspective", "late-night", "soulful"),
+            isMusicTrack = true,
+            lateNightScore = 0.86f,
+            focusScore = 0.52f,
+            grooveScore = 0.42f,
+            peakScore = 0.18f
+        )
+        val indieMatches = (0 until 12).map { i ->
+            TrackVibeCandidate(
+                songId = "indie$i",
+                artist = "Indie Artist $i",
+                title = "Chor Style $i",
+                bpm = 94f + (i % 4),
+                camelotKey = key8A,
+                energy = 0.48f,
+                brightness = 0.42f,
+                punch = 0.44f,
+                hasSemantic = true,
+                language = "Hindi",
+                genre = "Indie Pop",
+                subgenre = "Acoustic Sad",
+                moodTags = listOf("melancholic", "late-night", "acoustic"),
+                isMusicTrack = true,
+                lateNightScore = 0.84f,
+                focusScore = 0.56f,
+                grooveScore = 0.38f,
+                peakScore = 0.16f
+            )
+        }
+        val dancePop = (0 until 8).map { i ->
+            TrackVibeCandidate(
+                songId = "dance$i",
+                artist = "Pop Artist $i",
+                title = "Jehda Nasha Style $i",
+                bpm = 102f,
+                camelotKey = key8A,
+                energy = 0.58f,
+                brightness = 0.52f,
+                punch = 0.54f,
+                hasSemantic = true,
+                language = "Punjabi",
+                genre = "Dance Pop",
+                subgenre = "Club",
+                moodTags = listOf("upbeat", "energetic", "groovy"),
+                isMusicTrack = true,
+                lateNightScore = 0.20f,
+                focusScore = 0.15f,
+                grooveScore = 0.80f,
+                peakScore = 0.88f
+            )
+        }
+
+        val queue = VibeQueueEngine.buildSeedQueue(
+            seed = seed,
+            pool = listOf(seed) + indieMatches + dancePop,
+            maxTracks = 20
+        )
+
+        assertEquals("balli", queue.first())
+        assertTrue(
+            queue.any { it.startsWith("indie") },
+            "Expected Hindi melancholic indie tracks to match Urdu seed: $queue"
+        )
+        assertTrue(
+            queue.none { it.startsWith("dance") },
+            "Expected upbeat dance pop tracks to be excluded: $queue"
         )
     }
 }

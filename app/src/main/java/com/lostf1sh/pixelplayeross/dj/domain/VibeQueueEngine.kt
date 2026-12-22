@@ -16,24 +16,52 @@ data class TrackVibeCandidate(
     val brightness: Float = 0f,
     val punch: Float = 0f,
     val analysisVersion: Int = DJ_ANALYSIS_VERSION,
-    val durationMs: Long = 0L
-)
+    val durationMs: Long = 0L,
+    val hasSemantic: Boolean = false,
+    val language: String = "",
+    val genre: String = "",
+    val subgenre: String = "",
+    val moodTags: List<String> = emptyList(),
+    val isMusicTrack: Boolean = true,
+    val lateNightScore: Float = 0.5f,
+    val focusScore: Float = 0.5f,
+    val grooveScore: Float = 0.5f,
+    val peakScore: Float = 0.5f
+) {
+    fun scoreFor(preset: VibePreset): Float = when (preset) {
+        VibePreset.LATE_NIGHT -> lateNightScore
+        VibePreset.FOCUS -> focusScore
+        VibePreset.GROOVE -> grooveScore
+        VibePreset.PEAK -> peakScore
+    }.let { if (it.isFinite()) it.coerceIn(0f, 1f) else 0.5f }
+}
 
 /** Converts an analyzed audio profile into a vibe candidate for Pass 2B queue building. */
 fun TrackAudioProfile.toVibeCandidate(
     artist: String = this.artist,
-    title: String = this.title
+    title: String = this.title,
+    semantic: TrackSemanticProfile? = null
 ): TrackVibeCandidate = TrackVibeCandidate(
     songId = songId,
-    artist = artist,
-    title = title,
+    artist = semantic?.cleanArtist?.takeIf { it.isNotBlank() } ?: artist,
+    title = semantic?.cleanTitle?.takeIf { it.isNotBlank() } ?: title,
     bpm = bpm,
     camelotKey = camelotKey,
     energy = energy,
     brightness = brightness,
     punch = punch,
     analysisVersion = analysisVersion,
-    durationMs = durationMs
+    durationMs = durationMs,
+    hasSemantic = semantic != null,
+    language = semantic?.language.orEmpty(),
+    genre = semantic?.genre.orEmpty(),
+    subgenre = semantic?.subgenre.orEmpty(),
+    moodTags = semantic?.moodTags.orEmpty(),
+    isMusicTrack = semantic?.isMusicTrack ?: true,
+    lateNightScore = semantic?.lateNightScore ?: 0.5f,
+    focusScore = semantic?.focusScore ?: 0.5f,
+    grooveScore = semantic?.grooveScore ?: 0.5f,
+    peakScore = semantic?.peakScore ?: 0.5f
 )
 
 /**
@@ -92,7 +120,7 @@ object VibeQueueEngine {
     private const val COOLDOWN_WINDOW = 3
     private const val MIN_TRACKS = 12
     private const val PRESET_COST_CUTOFF = 0.42f
-    private const val SEED_COST_CUTOFF = 0.38f
+    private const val SEED_COST_CUTOFF = 0.35f
     private const val SEED_BPM_TOLERANCE = 16f
     private const val TRANSITION_BPM_TOLERANCE = 14f
     private const val OPENER_CANDIDATE_LIMIT = 10
@@ -119,10 +147,12 @@ object VibeQueueEngine {
         val seedTitleKey = canonicalTitleKey(seed.title)
             ?.takeIf { it.length >= CANONICAL_TITLE_MIN_LENGTH }
         val others = deduplicateByCanonicalTitle(
-            candidates = pool.asSequence()
-                .filter { it.songId.isNotBlank() && it.songId != seed.songId }
-                .distinctBy { it.songId }
-                .toList(),
+            candidates = excludeNonMusic(
+                pool.asSequence()
+                    .filter { it.songId.isNotBlank() && it.songId != seed.songId }
+                    .distinctBy { it.songId }
+                    .toList()
+            ),
             seedTitleKey = seedTitleKey
         )
         val analyzed = others.filter { it.isAnalyzed() }
@@ -137,8 +167,10 @@ object VibeQueueEngine {
             return fallback
         }
 
-        val normalizer = FeatureNormalizer(if (seed.isAnalyzed()) analyzed + seed else analyzed)
-        val selected = selectForSeed(seed, analyzed, maxTracks - 1, normalizer)
+        val musicAnalyzed = analyzed.filter { !it.hasSemantic || it.isMusicTrack }
+        val activePool = if (musicAnalyzed.size >= 6) musicAnalyzed else analyzed
+        val normalizer = FeatureNormalizer(if (seed.isAnalyzed()) activePool + seed else activePool)
+        val selected = selectForSeed(seed, activePool, maxTracks - 1, normalizer)
         val ordered = orderSmoothly(seed, selected, normalizer) { candidate ->
             seedCost(seed, candidate, normalizer)
         }
@@ -159,10 +191,12 @@ object VibeQueueEngine {
         if (maxTracks <= 0) return emptyList()
 
         val distinct = deduplicateByCanonicalTitle(
-            candidates = pool.asSequence()
-                .filter { it.songId.isNotBlank() }
-                .distinctBy { it.songId }
-                .toList(),
+            candidates = excludeNonMusic(
+                pool.asSequence()
+                    .filter { it.songId.isNotBlank() }
+                    .distinctBy { it.songId }
+                    .toList()
+            ),
             seedTitleKey = null
         )
         if (distinct.isEmpty()) return emptyList()
@@ -172,8 +206,10 @@ object VibeQueueEngine {
             return distinct.take(maxTracks).map { it.songId }
         }
 
-        val normalizer = FeatureNormalizer(analyzed)
-        val selected = selectForPreset(preset, analyzed, maxTracks, normalizer)
+        val musicAnalyzed = analyzed.filter { !it.hasSemantic || it.isMusicTrack }
+        val activePool = if (musicAnalyzed.size >= 6) musicAnalyzed else analyzed
+        val normalizer = FeatureNormalizer(activePool)
+        val selected = selectForPreset(preset, activePool, maxTracks, normalizer)
         if (selected.isEmpty()) return emptyList()
         val ordered = if (selectionSeed == 0L) {
             orderSmoothly(selected.first(), selected.drop(1), normalizer) { candidate ->
@@ -389,6 +425,11 @@ object VibeQueueEngine {
         return nonColliding.ifEmpty { remaining }
     }
 
+    private fun excludeNonMusic(candidates: List<TrackVibeCandidate>): List<TrackVibeCandidate> {
+        val music = candidates.filterNot { it.hasSemantic && !it.isMusicTrack }
+        return music.ifEmpty { candidates }
+    }
+
     private fun normalizedArtist(raw: String): String? {
         val cleaned = raw.trim().lowercase().replace(WHITESPACE_REGEX, " ")
         if (cleaned.isEmpty()) return null
@@ -405,7 +446,7 @@ object VibeQueueEngine {
         return scaled * scaled
     }
 
-    /** Lower cost = closer match. Blends energy, brightness, punch, harmony and tempo. */
+    /** Lower cost = closer match. Blends semantic profile (when cached) with DSP physics. */
     private fun seedCost(
         seed: TrackVibeCandidate,
         candidate: TrackVibeCandidate,
@@ -423,7 +464,7 @@ object VibeQueueEngine {
             maxBpmDelta = SEED_BPM_TOLERANCE,
             allowHalfDoubleTime = allowHalfDoubleTime
         )
-        return 0.30f * energyDist +
+        val dspCost = 0.30f * energyDist +
             outlierPenalty(energyDist) +
             0.20f * brightnessDist +
             outlierPenalty(brightnessDist) +
@@ -431,9 +472,14 @@ object VibeQueueEngine {
             outlierPenalty(punchDist) +
             0.14f * keyCost +
             0.18f * tempoCost
+        if (!(seed.hasSemantic && candidate.hasSemantic)) return dspCost
+        val semDist = semanticTrackDistance(seed, candidate)
+        return 0.55f * semDist +
+            outlierPenalty(semDist, threshold = 0.38f) +
+            0.45f * dspCost
     }
 
-    /** Lower cost = closer match to the preset's target energy/brightness/punch/BPM envelope. */
+    /** Lower cost = closer match to the preset's target envelope + semantic affinity. */
     private fun presetCost(
         preset: VibePreset,
         candidate: TrackVibeCandidate,
@@ -475,11 +521,16 @@ object VibeQueueEngine {
                     gentleBoundaryPenalty(0.25f - punch)
             }
         }
-        return 0.32f * energyDist +
+        val dspCost = 0.32f * energyDist +
             0.22f * brightnessDist +
             0.24f * punchDist +
             0.22f * tempoCost +
             boundaryPenalty
+        if (!candidate.hasSemantic) return dspCost
+        val affinity = candidate.scoreFor(preset)
+        val semanticDist = 1f - affinity
+        val semanticPenalty = steepBoundaryPenalty(0.46f - affinity)
+        return 0.55f * semanticDist + 0.45f * dspCost + semanticPenalty
     }
 
     private fun steepBoundaryPenalty(excess: Float): Float {
@@ -510,11 +561,71 @@ object VibeQueueEngine {
             allowHalfDoubleTime = allowHalfDoubleTime
         )
         val keyCost = harmonicCost(from.camelotKey, to.camelotKey)
-        return 0.26f * tempoCost +
+        val dspCost = 0.26f * tempoCost +
             0.18f * keyCost +
             0.24f * energyDist +
             0.16f * brightnessDist +
             0.16f * punchDist
+        if (!(from.hasSemantic && to.hasSemantic)) return dspCost
+        return 0.30f * semanticTrackDistance(from, to) + 0.70f * dspCost
+    }
+
+    private fun semanticTrackDistance(a: TrackVibeCandidate, b: TrackVibeCandidate): Float {
+        val profileDist = (
+            abs(a.lateNightScore - b.lateNightScore) +
+                abs(a.focusScore - b.focusScore) +
+                abs(a.grooveScore - b.grooveScore) +
+                abs(a.peakScore - b.peakScore)
+            ) / 4f
+
+        val genreA = a.genre.trim().lowercase()
+        val genreB = b.genre.trim().lowercase()
+        val subA = a.subgenre.trim().lowercase()
+        val subB = b.subgenre.trim().lowercase()
+        val genreDist = when {
+            genreA.isEmpty() || genreB.isEmpty() -> 0.35f
+            genreA == genreB && subA.isNotEmpty() && subA == subB -> 0.0f
+            genreA == genreB -> 0.15f
+            genreA in genreB || genreB in genreA -> 0.25f
+            else -> {
+                val tokensA = (genreA + " " + subA).split(' ', '-', '/').filter { it.length > 2 }.toSet()
+                val tokensB = (genreB + " " + subB).split(' ', '-', '/').filter { it.length > 2 }.toSet()
+                if (tokensA.intersect(tokensB).isNotEmpty()) 0.35f else 0.65f
+            }
+        }
+
+        val tagsA = a.moodTags.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.toSet()
+        val tagsB = b.moodTags.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.toSet()
+        val moodDist = if (tagsA.isEmpty() || tagsB.isEmpty()) {
+            0.35f
+        } else {
+            val unionSize = tagsA.union(tagsB).size
+            1f - (tagsA.intersect(tagsB).size.toFloat() / unionSize.coerceAtLeast(1))
+        }
+
+        val langA = canonicalLanguageFamily(a.language)
+        val langB = canonicalLanguageFamily(b.language)
+        val langDist = when {
+            langA.isEmpty() || langB.isEmpty() -> 0.15f
+            langA == langB -> 0.0f
+            (langA == "hindi-urdu" && langB == "punjabi") ||
+                (langA == "punjabi" && langB == "hindi-urdu") -> 0.12f
+            else -> 0.25f
+        }
+
+        return (0.52f * profileDist + 0.22f * genreDist + 0.18f * moodDist + 0.08f * langDist)
+            .coerceIn(0f, 1f)
+    }
+
+    private fun canonicalLanguageFamily(raw: String): String {
+        val clean = raw.trim().lowercase()
+        if (clean.isEmpty()) return ""
+        return when {
+            "urdu" in clean || "hindi" in clean || "hindustani" in clean -> "hindi-urdu"
+            "punjabi" in clean -> "punjabi"
+            "english" in clean -> "english"
+            else -> clean
+        }
     }
 
     /**
@@ -596,7 +707,10 @@ object VibeQueueEngine {
         return CamelotWheel.normalizedKeyCost(from, to)
     }
 
-    private fun TrackVibeCandidate.isAnalyzed(): Boolean {
+    private fun TrackVibeCandidate.isAnalyzed(): Boolean =
+        hasAnalyzedAudio() || hasSemantic
+
+    private fun TrackVibeCandidate.hasAnalyzedAudio(): Boolean {
         if (analysisVersion < DJ_ANALYSIS_VERSION) return false
         if (!bpm.isFinite() || bpm <= 0f) return false
         if (!energy.isFinite()) return false
@@ -617,7 +731,7 @@ object VibeQueueEngine {
     private const val ORDER_JITTER_SEED_SALT = 0x5DEECE66DL
     private val WHITESPACE_REGEX = Regex("\\s+")
     private val TRACK_NUMBER_PREFIX_REGEX = Regex("""^\d+\s*[.\-_]\s*""")
-    private val JUNK_PREFIX_REGEX = Regex("""^(?:y2mate\.com|www\.[a-z0-9.-]+\.com)\s*-\s*""")
+    private val JUNK_PREFIX_REGEX = Regex("""^(?:y2mate\.[a-z]+|y2meta\.com|www\.[a-z0-9.-]+\.com)\s*-\s*""")
     private val FILE_EXTENSION_REGEX = Regex("""\.(?:mp3|wav|m4a|flac|ogg|opus|aac|webm)$""")
     private val BRACKET_SUFFIX_REGEX = Regex(
         """\s*[\(\[][^)\]]*(?:official|video|audio|lyrics?|visuali[sz]er|remaster\w*|hd|hq|4k|mv|full\s*(?:song|video|audio)|\d+\s*kbps|mp3)[^)\]]*[\)\]]"""

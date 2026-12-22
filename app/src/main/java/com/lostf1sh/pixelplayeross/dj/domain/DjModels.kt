@@ -3,6 +3,25 @@ package com.lostf1sh.pixelplayeross.dj.domain
 /** Bumped whenever the PCM analyzer gains new cached features that require a refresh. */
 const val DJ_ANALYSIS_VERSION = 3
 
+/** Bumped whenever the semantic enrichment prompt/schema changes and requires re-tagging. */
+const val DJ_SEMANTIC_VERSION = 1
+
+data class TrackSemanticProfile(
+    val songId: String,
+    val cleanTitle: String = "",
+    val cleanArtist: String = "",
+    val language: String = "",
+    val genre: String = "",
+    val subgenre: String = "",
+    val moodTags: List<String> = emptyList(),
+    val isMusicTrack: Boolean = true,
+    val lateNightScore: Float = 0.5f,
+    val focusScore: Float = 0.5f,
+    val grooveScore: Float = 0.5f,
+    val peakScore: Float = 0.5f,
+    val semanticVersion: Int = DJ_SEMANTIC_VERSION
+)
+
 enum class CamelotMode { A, B }
 
 data class CamelotKey(val number: Int, val mode: CamelotMode) {

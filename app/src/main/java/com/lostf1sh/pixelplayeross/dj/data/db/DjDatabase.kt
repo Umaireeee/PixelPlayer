@@ -10,9 +10,10 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         TrackAnalysisEntity::class,
         CustomTransitionEntity::class,
         DiscoveryFeedbackEntity::class,
-        DeviceMixProfileEntity::class
+        DeviceMixProfileEntity::class,
+        TrackSemanticEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class DjDatabase : RoomDatabase() {
@@ -20,6 +21,7 @@ abstract class DjDatabase : RoomDatabase() {
     abstract fun customTransitionDao(): CustomTransitionDao
     abstract fun discoveryFeedbackDao(): DiscoveryFeedbackDao
     abstract fun deviceMixProfileDao(): DeviceMixProfileDao
+    abstract fun trackSemanticDao(): TrackSemanticDao
 
     companion object {
         const val DB_NAME = "euphoria_dj.db"
@@ -35,6 +37,34 @@ abstract class DjDatabase : RoomDatabase() {
                 )
                 db.execSQL(
                     "ALTER TABLE track_analysis ADD COLUMN analysisVersion INTEGER NOT NULL DEFAULT 1"
+                )
+            }
+        }
+
+        /** Non-destructive 2 -> 3 upgrade: adds cached AI semantic profiles table. */
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `track_semantic_profiles` (
+                        `songId` TEXT NOT NULL,
+                        `metadataHash` TEXT NOT NULL,
+                        `cleanTitle` TEXT NOT NULL,
+                        `cleanArtist` TEXT NOT NULL,
+                        `language` TEXT NOT NULL,
+                        `genre` TEXT NOT NULL,
+                        `subgenre` TEXT NOT NULL,
+                        `moodTagsCsv` TEXT NOT NULL,
+                        `isMusicTrack` INTEGER NOT NULL DEFAULT 1,
+                        `lateNightScore` REAL NOT NULL DEFAULT 0.5,
+                        `focusScore` REAL NOT NULL DEFAULT 0.5,
+                        `grooveScore` REAL NOT NULL DEFAULT 0.5,
+                        `peakScore` REAL NOT NULL DEFAULT 0.5,
+                        `semanticVersion` INTEGER NOT NULL DEFAULT 1,
+                        `enrichedAtMs` INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY(`songId`)
+                    )
+                    """.trimIndent()
                 )
             }
         }
