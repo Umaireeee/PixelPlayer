@@ -15,8 +15,16 @@ import com.lostf1sh.pixelplayeross.data.model.Song
 import dagger.hilt.components.SingletonComponent
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicInteger
 import timber.log.Timber
 
 /**
@@ -30,8 +38,8 @@ interface TrackAnalysisWorkerEntryPoint {
 }
 
 /**
- * Background WorkManager worker that sequentially analyzes local tracks that lack a fresh
- * cached profile. Progress is reported as ("done", "total") pairs for the UI scan banner.
+ * Background WorkManager worker that analyzes local tracks (up to two concurrently) that lack
+ * a fresh cached profile. Progress is reported as ("done", "total") pairs for the UI scan banner.
  */
 class TrackAnalysisWorker(
     appContext: Context,
@@ -59,37 +67,52 @@ class TrackAnalysisWorker(
                 )
             )
 
-            var done = 0
-            var analyzed = 0
-            pending.chunked(BATCH_SIZE).forEach { batch ->
-                for (song in batch) {
-                    ensureActive()
-                    val uriOrPath = song.resolvableUriOrPath()
-                    if (uriOrPath.isNotBlank()) {
-                        val profile = try {
-                            repository.analyzeSongNow(
-                                songId = song.id,
-                                uriOrPath = uriOrPath,
-                                durationMs = song.duration
-                            )
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (t: Throwable) {
-                            Timber.tag(TAG).e(t, "Failed to analyze song %s (%s)", song.id, uriOrPath)
-                            null
+            val analyzed = AtomicInteger(0)
+            val doneCount = AtomicInteger(0)
+            val progressMutex = Mutex()
+            val semaphore = Semaphore(MAX_CONCURRENT_ANALYSES)
+
+            coroutineScope {
+                pending.map { song ->
+                    async(Dispatchers.Default) {
+                        semaphore.withPermit {
+                            ensureActive()
+                            val uriOrPath = song.resolvableUriOrPath()
+                            if (uriOrPath.isNotBlank()) {
+                                // analyzeSongNow persists each completed profile into DjDatabase.
+                                val profile = try {
+                                    repository.analyzeSongNow(
+                                        songId = song.id,
+                                        uriOrPath = uriOrPath,
+                                        durationMs = song.duration
+                                    )
+                                } catch (cancelled: CancellationException) {
+                                    throw cancelled
+                                } catch (t: Throwable) {
+                                    Timber.tag(TAG).e(
+                                        t,
+                                        "Failed to analyze song %s (%s)",
+                                        song.id,
+                                        uriOrPath
+                                    )
+                                    null
+                                }
+                                if (profile != null) analyzed.incrementAndGet()
+                            }
+                            progressMutex.withLock {
+                                val done = doneCount.incrementAndGet()
+                                setProgress(
+                                    workDataOf(
+                                        PROGRESS_DONE to done,
+                                        PROGRESS_TOTAL to total
+                                    )
+                                )
+                            }
                         }
-                        if (profile != null) analyzed++
                     }
-                    done++
-                    setProgress(
-                        workDataOf(
-                            PROGRESS_DONE to done,
-                            PROGRESS_TOTAL to total
-                        )
-                    )
-                }
+                }.awaitAll()
             }
-            if (analyzed == 0) {
+            if (analyzed.get() == 0) {
                 Result.failure(
                     workDataOf(
                         ERROR_MESSAGE to "Could not decode any of the selected tracks."
@@ -152,7 +175,7 @@ class TrackAnalysisWorker(
         private const val KEY_SONG_IDS = "song_ids"
         private const val SONG_ID_DELIMITER = '\n'
         private const val MAX_INPUT_DATA_BYTES = 8 * 1024
-        private const val BATCH_SIZE = 4
+        private const val MAX_CONCURRENT_ANALYSES = 2
         private const val TAG = "TrackAnalysisWorker"
 
         fun enqueue(workManager: WorkManager, requestedSongIds: Collection<String> = emptyList()) {

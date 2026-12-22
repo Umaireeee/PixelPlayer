@@ -13,12 +13,12 @@ import java.nio.ByteOrder
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.math.ceil
-import kotlin.math.min
 import timber.log.Timber
 
 /**
- * PCM captured from a single local track, already downmixed to mono and decimated to <= 22050 Hz.
- * Decoding is capped at the first four minutes so peak RAM stays roughly ~20MB per track.
+ * PCM captured from a single local track, already downmixed to mono and decimated to ~11025 Hz.
+ * For long tracks this holds a capped 35-second analysis window starting around 20% into the
+ * track; [durationMs] still reports the full track duration when it is known.
  */
 data class DecodedMonoPcm(
     val samples: FloatArray,
@@ -39,6 +39,7 @@ class AndroidPcmDecoder @Inject constructor(
         if (uriOrPath.isBlank()) return null
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
+        val startedNanos = System.nanoTime()
         try {
             if (!openExtractor(extractor, uriOrPath)) return null
 
@@ -54,6 +55,16 @@ class AndroidPcmDecoder @Inject constructor(
             if (mime.isNullOrBlank()) {
                 Timber.tag(TAG).w("Audio track has no MIME type in %s", uriOrPath)
                 return null
+            }
+
+            val knownDurationUs = inputFormat.longOrDefault(MediaFormat.KEY_DURATION, 0L)
+            val knownDurationMs = if (knownDurationUs > 0L) knownDurationUs / 1000L else 0L
+            if (knownDurationUs > 0L) {
+                val seekUs = (knownDurationUs * SEEK_FRACTION_NUMERATOR) /
+                    SEEK_FRACTION_DENOMINATOR
+                runCatching {
+                    extractor.seekTo(seekUs.coerceAtLeast(0L), MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                }
             }
 
             var sourceSampleRate = inputFormat.intOrDefault(
@@ -75,11 +86,7 @@ class AndroidPcmDecoder @Inject constructor(
             codec.configure(inputFormat, null, null, 0)
             codec.start()
 
-            val initialCapacity = min(
-                maxOutputSamples,
-                (outputSampleRate.toLong() * INITIAL_SECONDS_CAPACITY).toInt().coerceAtLeast(1024)
-            )
-            val accumulator = FloatAccumulator(initialCapacity)
+            val accumulator = FloatAccumulator(maxOutputSamples)
             val downsampler = PcmDownsampler(decimationFactor, accumulator, maxOutputSamples)
             val bufferInfo = MediaCodec.BufferInfo()
 
@@ -89,6 +96,11 @@ class AndroidPcmDecoder @Inject constructor(
             var idleLoops = 0
 
             while (!outputDone && accumulator.size < maxOutputSamples) {
+                if (System.nanoTime() - startedNanos > WALL_CLOCK_CAP_NS) {
+                    Timber.tag(TAG).w("Decode wall-clock cap reached for %s", uriOrPath)
+                    break
+                }
+
                 var progressed = false
 
                 if (!inputDone) {
@@ -156,6 +168,7 @@ class AndroidPcmDecoder @Inject constructor(
                             ).toInt().coerceAtLeast(1)
                             outputSampleRate = (outRate / decimationFactor).coerceAtLeast(1)
                             maxOutputSamples = maxSamplesFor(outputSampleRate)
+                            accumulator.ensureCapacity(maxOutputSamples)
                             downsampler.configure(decimationFactor, maxOutputSamples)
                         }
                         progressed = true
@@ -210,12 +223,17 @@ class AndroidPcmDecoder @Inject constructor(
                 return null
             }
             val samples = accumulator.toArray()
-            val decodedDurationMs = (samples.size.toLong() * 1000L / outputSampleRate)
-                .coerceAtMost(MAX_DURATION_MS)
+            val decodedWindowMs = (samples.size.toLong() * 1000L / outputSampleRate)
+                .coerceAtMost(ANALYSIS_WINDOW_MS)
+            val reportedDurationMs = if (knownDurationMs > 0L) {
+                knownDurationMs
+            } else {
+                decodedWindowMs
+            }
             return DecodedMonoPcm(
                 samples = samples,
                 sampleRate = outputSampleRate,
-                durationMs = decodedDurationMs
+                durationMs = reportedDurationMs
             )
         } catch (t: Throwable) {
             Timber.tag(TAG).e(t, "PCM decode failed for %s", uriOrPath)
@@ -334,12 +352,17 @@ class AndroidPcmDecoder @Inject constructor(
 
     private fun maxSamplesFor(outputSampleRate: Int): Int {
         val rate = outputSampleRate.coerceAtLeast(1)
-        return ((MAX_DURATION_MS * rate) / 1000L).coerceAtLeast(1L).toInt()
+        return ((ANALYSIS_WINDOW_MS * rate) / 1000L).coerceAtLeast(1L).toInt()
     }
 
     private fun MediaFormat.intOrDefault(key: String, default: Int): Int {
         if (!containsKey(key)) return default
         return runCatching { getInteger(key) }.getOrDefault(default)
+    }
+
+    private fun MediaFormat.longOrDefault(key: String, default: Long): Long {
+        if (!containsKey(key)) return default
+        return runCatching { getLong(key) }.getOrDefault(default)
     }
 
     private class PcmDownsampler(
@@ -378,17 +401,26 @@ class AndroidPcmDecoder @Inject constructor(
         }
     }
 
-    private class FloatAccumulator(initialCapacity: Int) {
-        private var data = FloatArray(initialCapacity.coerceAtLeast(16))
+    /**
+     * Fixed-capacity primitive float accumulator. Allocated once up front so decoding performs
+     * no boxing and no per-sample list growth.
+     */
+    private class FloatAccumulator(capacity: Int) {
+        private var data = FloatArray(capacity.coerceAtLeast(16))
         var size = 0
             private set
 
-        fun add(value: Float) {
-            if (size >= data.size) {
-                val grown = data.size + (data.size shr 1) + 16
-                data = data.copyOf(grown)
+        fun ensureCapacity(capacity: Int) {
+            val needed = capacity.coerceAtLeast(16)
+            if (data.size < needed) {
+                data = data.copyOf(needed)
             }
-            data[size++] = value
+        }
+
+        fun add(value: Float) {
+            if (size < data.size) {
+                data[size++] = value
+            }
         }
 
         fun toArray(): FloatArray = data.copyOf(size)
@@ -396,10 +428,12 @@ class AndroidPcmDecoder @Inject constructor(
 
     private companion object {
         const val TAG = "AndroidPcmDecoder"
-        const val MAX_OUTPUT_SAMPLE_RATE = 22_050
+        const val MAX_OUTPUT_SAMPLE_RATE = 11_025
         const val DEFAULT_SAMPLE_RATE = 44_100
-        const val MAX_DURATION_MS = 4L * 60L * 1000L
-        const val INITIAL_SECONDS_CAPACITY = 20
+        const val ANALYSIS_WINDOW_MS = 35L * 1000L
+        const val SEEK_FRACTION_NUMERATOR = 20L
+        const val SEEK_FRACTION_DENOMINATOR = 100L
+        const val WALL_CLOCK_CAP_NS = 10_000_000_000L
         const val DEQUEUE_TIMEOUT_US = 10_000L
         const val MAX_IDLE_LOOPS = 500
     }

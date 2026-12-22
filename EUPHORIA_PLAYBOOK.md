@@ -445,6 +445,12 @@ You are executing a token-budgeted, phase-by-phase build on `PixelPlayer`.
 
 # MILESTONE 3 â€” DUAL-DECK BEAT-MATCHED AUTO-MIX & VISUAL MIX EDITOR
 
+### M3 Wavelet-Safe Audio Rules (MANDATORY, LOCKED)
+All M3 dual-deck audio code MUST enforce these constraints:
+- **Single shared `audioSessionId`** across Deck A and Deck B so external system EQs (Wavelet) never drop out or rebind during crossfades.
+- **Attenuate-only `-14 LUFS` loudness normalization** (never boost above 0 dB) to preserve clean headroom when two tracks overlap.
+- **Subtractive-only Bass-Swap EQ** (cut outgoing low end below 180 Hz; never apply positive EQ gain) to prevent kick clashes and limiter pumping.
+
 ## M3.1 â€” Pure-Kotlin Biquad Filter DSP Math & `BassSwapCurve`
 **READ ONLY:**
 - `EUPHORIA_PLAYBOOK.md` (header + M3.1)

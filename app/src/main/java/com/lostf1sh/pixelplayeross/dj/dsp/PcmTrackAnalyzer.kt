@@ -94,23 +94,24 @@ class PcmTrackAnalyzer @Inject constructor() {
 
         val halfBins = BPM_FRAME_SIZE / 2 + 1
         val prevMag = DoubleArray(halfBins)
-        val frameReal = FloatArray(BPM_FRAME_SIZE)
-        val frameImag = FloatArray(BPM_FRAME_SIZE)
+        val frameReal = DoubleArray(BPM_FRAME_SIZE)
+        val frameImag = DoubleArray(BPM_FRAME_SIZE)
+        val hann = FftMath.hannWindow(BPM_FRAME_SIZE)
         val onset = DoubleArray(frameCount)
 
         for (f in 0 until frameCount) {
             val start = f * BPM_HOP
             for (i in 0 until BPM_FRAME_SIZE) {
                 val sample = monoPcm[start + i]
-                frameReal[i] = if (sample.isFinite()) sample else 0f
-                frameImag[i] = 0f
+                frameReal[i] = if (sample.isFinite()) sample.toDouble() else 0.0
+                frameImag[i] = 0.0
             }
-            FftMath.applyHannWindow(frameReal)
+            FftMath.applyWindow(frameReal, hann)
             FftMath.fft(frameReal, frameImag)
 
             var flux = 0.0
             for (k in 1 until halfBins) {
-                val mag = hypot(frameReal[k].toDouble(), frameImag[k].toDouble())
+                val mag = hypot(frameReal[k], frameImag[k])
                 if (!mag.isFinite()) continue
                 val diff = mag - prevMag[k]
                 if (diff > 0.0) flux += diff
@@ -152,15 +153,31 @@ class PcmTrackAnalyzer @Inject constructor() {
             acf[lag] = acc / limit
         }
 
-        var bestLag = minLag
-        var bestValue = acf[bestLag]
-        for (lag in (minLag + 1)..maxLag) {
-            if (acf[lag] > bestValue) {
-                bestValue = acf[lag]
+        var bestLag = -1
+        var bestScore = Double.NEGATIVE_INFINITY
+        for (lag in minLag..maxLag) {
+            val raw = acf[lag]
+            if (!raw.isFinite() || raw <= 0.0) continue
+            val candidateBpm = 60.0 * frameRate / lag
+            var score = raw * tempoPrior(candidateBpm)
+
+            // A 1.5x faster pulse means this lag is a 2:3 triplet alias (e.g. 83 BPM
+            // mistaken for 124 BPM). Gently penalize it when the duple pulse is strong.
+            val dupleLag = lag * (2.0 / 3.0)
+            if (dupleLag >= minLag && dupleLag <= maxLag) {
+                val dupleAcf = interpolateAcf(acf, dupleLag)
+                if (dupleAcf > 0.0 && dupleAcf >= raw * TRIPLET_ALIAS_MIN_RATIO) {
+                    score *= TRIPLET_ALIAS_PENALTY
+                }
+            }
+
+            if (score > bestScore) {
+                bestScore = score
                 bestLag = lag
             }
         }
-        if (!bestValue.isFinite() || bestValue <= 0.0) return 0f
+        val bestValue = if (bestLag >= 0) acf[bestLag] else Double.NEGATIVE_INFINITY
+        if (bestLag < 0 || !bestValue.isFinite() || bestValue <= 0.0) return 0f
 
         val y0 = acf[bestLag - 1]
         val y1 = acf[bestLag]
@@ -186,6 +203,31 @@ class PcmTrackAnalyzer @Inject constructor() {
         return bpm.toFloat()
     }
 
+    /**
+     * Light perceptual tempo prior: flat across the DJ-friendly 70..145 BPM plateau,
+     * tapering smoothly (never hard-rejecting) above it.
+     */
+    private fun tempoPrior(bpm: Double): Double {
+        if (bpm in MIN_PREFERRED_BPM..MAX_PREFERRED_BPM) return 1.0
+        if (bpm > MAX_PREFERRED_BPM) {
+            val span = (MAX_BPM_SEARCH - MAX_PREFERRED_BPM).coerceAtLeast(1.0)
+            val excess = ((bpm - MAX_PREFERRED_BPM) / span).coerceIn(0.0, 1.0)
+            return 1.0 - (1.0 - HIGH_TEMPO_PRIOR_MIN) * excess
+        }
+        val span = MIN_PREFERRED_BPM.coerceAtLeast(1.0)
+        val deficit = ((MIN_PREFERRED_BPM - bpm) / span).coerceIn(0.0, 1.0)
+        return 1.0 - (1.0 - LOW_TEMPO_PRIOR_MIN) * deficit
+    }
+
+    private fun interpolateAcf(acf: DoubleArray, lag: Double): Double {
+        val lo = floor(lag).toInt()
+        val hi = ceil(lag).toInt()
+        if (lo < 0 || hi >= acf.size) return 0.0
+        if (lo == hi) return acf[lo]
+        val frac = lag - lo
+        return acf[lo] * (1.0 - frac) + acf[hi] * frac
+    }
+
     // ---------------------------------------------------------------------------------------------
     // Camelot key detection: 4096-point FFT chroma + Krumhansl-Schmuckler correlation
     // ---------------------------------------------------------------------------------------------
@@ -197,16 +239,24 @@ class PcmTrackAnalyzer @Inject constructor() {
         val regionEnd = (totalSamples * 0.80).toInt().coerceIn(regionStart + 1, totalSamples)
         val regionLength = regionEnd - regionStart
 
+        val hopSamples = max(
+            KEY_FFT_SIZE / 2,
+            (sampleRate.toLong() * KEY_HOP_MS / 1000L).toInt()
+        )
         val frameCount = if (regionLength <= KEY_FFT_SIZE) {
             1
         } else {
-            min(KEY_MAX_FRAMES, max(1, regionLength / (KEY_FFT_SIZE / 2)))
+            min(
+                KEY_MAX_FRAMES,
+                max(1, (regionLength - KEY_FFT_SIZE) / hopSamples + 1)
+            )
         }
 
         val chroma = DoubleArray(12)
-        val real = FloatArray(KEY_FFT_SIZE)
-        val imag = FloatArray(KEY_FFT_SIZE)
+        val real = DoubleArray(KEY_FFT_SIZE)
+        val imag = DoubleArray(KEY_FFT_SIZE)
         val magnitudes = DoubleArray(KEY_FFT_SIZE / 2 + 1)
+        val hann = FftMath.hannWindow(KEY_FFT_SIZE)
 
         val minBin = max(1, ceil(MIN_KEY_FREQ * KEY_FFT_SIZE / sampleRate.toDouble()).toInt())
         val maxBin = min(
@@ -218,19 +268,19 @@ class PcmTrackAnalyzer @Inject constructor() {
             val base = if (frameCount == 1 || regionLength <= KEY_FFT_SIZE) {
                 regionStart
             } else {
-                regionStart + frame * (regionLength - KEY_FFT_SIZE) / (frameCount - 1)
+                regionStart + frame * hopSamples
             }
             for (i in 0 until KEY_FFT_SIZE) {
                 val idx = base + i
                 val sample = if (idx < regionEnd && idx < totalSamples) monoPcm[idx] else 0f
-                real[i] = if (sample.isFinite()) sample else 0f
-                imag[i] = 0f
+                real[i] = if (sample.isFinite()) sample.toDouble() else 0.0
+                imag[i] = 0.0
             }
-            FftMath.applyHannWindow(real)
+            FftMath.applyWindow(real, hann)
             FftMath.fft(real, imag)
 
             for (k in 0..KEY_FFT_SIZE / 2) {
-                val mag = hypot(real[k].toDouble(), imag[k].toDouble())
+                val mag = hypot(real[k], imag[k])
                 magnitudes[k] = if (mag.isFinite()) mag else 0.0
             }
 
@@ -258,7 +308,8 @@ class PcmTrackAnalyzer @Inject constructor() {
         val rotated = DoubleArray(12)
 
         for (root in 0 until 12) {
-            for (major in booleanArrayOf(true, false)) {
+            for (modeIndex in 0 until 2) {
+                val major = modeIndex == 0
                 val profile = if (major) MAJOR_PROFILE else MINOR_PROFILE
                 for (p in 0 until 12) {
                     rotated[p] = profile[(p - root + 12) % 12]
@@ -490,9 +541,16 @@ class PcmTrackAnalyzer @Inject constructor() {
         const val MAX_BPM_SEARCH = 175.0
         const val MIN_OUTPUT_BPM = 75.0
         const val MAX_OUTPUT_BPM = 165.0
+        const val MIN_PREFERRED_BPM = 70.0
+        const val MAX_PREFERRED_BPM = 145.0
+        const val HIGH_TEMPO_PRIOR_MIN = 0.78
+        const val LOW_TEMPO_PRIOR_MIN = 0.85
+        const val TRIPLET_ALIAS_PENALTY = 0.70
+        const val TRIPLET_ALIAS_MIN_RATIO = 0.65
 
         const val KEY_FFT_SIZE = 4096
         const val KEY_MAX_FRAMES = 24
+        const val KEY_HOP_MS = 220.0
         const val MIN_KEY_SAMPLES = 1024
         const val MIN_KEY_FREQ = 65.0
         const val MAX_KEY_FREQ = 2000.0
