@@ -1,9 +1,9 @@
 package com.lostf1sh.pixelplayeross.dj.data.analysis
 
 import android.content.Context
-import androidx.hilt.EntryPoint
-import androidx.hilt.InstallIn
-import androidx.hilt.android.EntryPointAccessors
+import dagger.hilt.EntryPoint
+import dagger.hilt.InstallIn
+import dagger.hilt.android.EntryPointAccessors
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingWorkPolicy
