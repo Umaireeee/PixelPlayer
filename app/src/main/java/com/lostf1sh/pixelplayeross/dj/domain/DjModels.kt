@@ -1,0 +1,59 @@
+package com.lostf1sh.pixelplayeross.dj.domain
+
+enum class CamelotMode { A, B }
+
+data class CamelotKey(val number: Int, val mode: CamelotMode) {
+    init {
+        require(number in 1..12) { "Camelot key number must be in 1..12, was $number" }
+    }
+
+    val label: String
+        get() = "$number${mode.name}"
+
+    companion object {
+        fun parse(raw: String?): CamelotKey? {
+            val trimmed = raw?.trim()?.uppercase().orEmpty()
+            if (trimmed.length < 2) return null
+
+            val mode = when (trimmed.last()) {
+                'A' -> CamelotMode.A
+                'B' -> CamelotMode.B
+                else -> return null
+            }
+
+            val numberPart = trimmed.dropLast(1)
+            if (numberPart.isEmpty() || numberPart.any { !it.isDigit() }) return null
+
+            val number = numberPart.toIntOrNull() ?: return null
+            if (number !in 1..12) return null
+
+            return CamelotKey(number, mode)
+        }
+    }
+}
+
+enum class FlowMode { SMOOTH, BUILD, WIND_DOWN, WAVE_ARC }
+
+enum class TransitionPreset { AUTO, BLEND, RISE, FADE, SLAM }
+
+data class TrackAudioProfile(
+    val songId: String,
+    val bpm: Float,
+    val camelotKey: CamelotKey?,
+    val energy: Float,
+    val lufs: Float,
+    val durationMs: Long,
+    val introEndMs: Long,
+    val outroStartMs: Long,
+    val peakDropMs: Long,
+    val waveformPeaks: List<Float> = emptyList()
+)
+
+data class SmartReorderConfig(
+    val flowMode: FlowMode = FlowMode.SMOOTH,
+    val maxBpmDelta: Float = 12f,
+    val allowHalfDoubleTime: Boolean = true,
+    val bpmWeight: Float = 0.55f,
+    val keyWeight: Float = 0.35f,
+    val energyWeight: Float = 0.10f
+)

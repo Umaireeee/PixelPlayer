@@ -1,0 +1,430 @@
+﻿=== SETTINGS ===
+pluginManagement {
+    repositories {
+        google {
+            content {
+                includeGroupByRegex("com\\.android.*")
+                includeGroupByRegex("com\\.google.*")
+                includeGroupByRegex("androidx.*")
+            }
+        }
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+plugins {
+    id("org.gradle.toolchains.foojay-resolver-convention") version "1.0.0"
+}
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories {
+        google()
+        mavenCentral()
+        maven("https://jitpack.io") {
+            content {
+                includeGroup("com.github.philburk")
+                includeGroup("com.github.racra")
+            }
+        }
+    }
+}
+
+rootProject.name = "PixelPlayer"
+include(":app")
+include(":baselineprofile")
+
+=== APP SDK & NAMESPACE ===
+namespace = "com.lostf1sh.pixelplayeross"
+compileSdk = 37
+applicationId = "com.pixel.player"
+minSdk = 30
+targetSdk = 37
+applicationIdSuffix = ".debug"
+sourceCompatibility = JavaVersion.VERSION_21
+targetCompatibility = JavaVersion.VERSION_21
+jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_21)
+
+=== LIBS VERSIONS ===
+coilCompose = "2.7.0"
+composeMaterialIcons = "1.7.8"
+composeUi = "1.12.1"
+hiltAndroid = "2.60.1"
+hiltNavigationCompose = "1.4.0"
+ktor = "3.5.2"
+kotlin = "2.4.10"
+junit = "4.13.2"
+junitVersion = "1.3.0"
+junitJupiter = "6.1.2"
+kotlinx-coroutines = "1.11.0"
+kotlinxCollectionsImmutable = "0.5.1"
+kotlinxSerializationJson = "1.11.0"
+activityCompose = "1.13.0"
+composeBom = "2026.09.00"
+media3Session = "1.10.1"
+navigationCompose = "2.9.8"
+roomCompiler = "2.8.4"
+roomKtx = "2.8.4"
+roomRuntime = "2.8.4"
+junit5 = "6.1.2"
+ksp = "2.3.10"
+smoothCornerRectAndroidCompose = "v1.0.0"
+workRuntimeKtx = "2.11.2"
+composeTesting = "1.0.0-alpha03"
+mockk = "1.14.11"
+turbine = "1.2.1"
+retrofit = "3.0.0"
+okhttp = "5.4.0"
+benchmarkMacroJunit4 = "1.4.1"
+junitplatformlauncher = { group = "org.junit.platform", name = "junit-platform-launcher", version.ref = "junitJupiter" }
+worktesting = { group = "androidx.work", name = "work-testing", version.ref = "workRuntimeKtx" }
+androidx-animation = { module = "androidx.compose.animation:animation", version.ref = "animation" }
+androidx-foundation = { module = "androidx.compose.foundation:foundation", version.ref = "foundation" }
+androidx-hilt-lifecycle-viewmodel-compose = { module = "androidx.hilt:hilt-lifecycle-viewmodel-compose", version.ref = "hiltNavigationCompose" }
+androidx-hilt-navigation-compose = { module = "androidx.hilt:hilt-navigation-compose", version.ref = "hiltNavigationCompose" }
+androidx-hilt-work = { module = "androidx.hilt:hilt-work", version.ref = "hiltNavigationCompose" }
+androidx-material-icons-core = { module = "androidx.compose.material:material-icons-core", version.ref = "composeMaterialIcons" }
+androidx-material-icons-extended = { module = "androidx.compose.material:material-icons-extended", version.ref = "composeMaterialIcons" }
+androidx-media3-exoplayer = { module = "androidx.media3:media3-exoplayer", version.ref = "media3Session" }
+androidx-media3-exoplayer-midi = { module = "androidx.media3:media3-exoplayer-midi", version.ref = "media3Session" }
+androidx-media3-exoplayer-hls = { module = "androidx.media3:media3-exoplayer-hls", version.ref = "media3Session" }
+androidx-media3-session = { module = "androidx.media3:media3-session", version.ref = "media3Session" }
+androidx-media3-exoplayer-ffmpeg = { module = "org.jellyfin.media3:media3-ffmpeg-decoder", version = "1.9.0+1" }
+androidx-navigation-compose = { module = "androidx.navigation:navigation-compose", version.ref = "navigationCompose" }
+androidx-room-compiler = { module = "androidx.room:room-compiler", version.ref = "roomCompiler" }
+androidx-room-ktx = { module = "androidx.room:room-ktx", version.ref = "roomKtx" }
+androidx-room-runtime = { module = "androidx.room:room-runtime", version.ref = "roomRuntime" }
+androidx-room-paging = { module = "androidx.room:room-paging", version.ref = "roomRuntime" }
+androidx-room-testing = { module = "androidx.room:room-testing", version.ref = "roomRuntime" }
+androidx-paging-compose = { module = "androidx.paging:paging-compose", version.ref = "paging" }
+androidx-work-runtime-ktx = { module = "androidx.work:work-runtime-ktx", version.ref = "workRuntimeKtx" }
+coil-compose = { module = "io.coil-kt:coil-compose", version.ref = "coilCompose" }
+hilt-android = { module = "com.google.dagger:hilt-android", version.ref = "hiltAndroid" }
+hilt-android-compiler = { module = "com.google.dagger:hilt-android-compiler", version.ref = "hiltAndroid" }
+androidx-hilt-compiler = { module = "androidx.hilt:hilt-compiler", version.ref = "hiltNavigationCompose" }
+junit = { group = "junit", name = "junit", version.ref = "junit" }
+androidx-junit = { group = "androidx.test.ext", name = "junit", version.ref = "junitVersion" }
+junit-jupiter-params = { group = "org.junit.jupiter", name = "junit-jupiter-params", version.ref = "junit5" }
+androidx-lifecycle-runtime-compose = { group = "androidx.lifecycle", name = "lifecycle-runtime-compose", version.ref = "lifecycleRuntimeKtx" }
+androidx-activity-compose = { group = "androidx.activity", name = "activity-compose", version.ref = "activityCompose" }
+androidx-compose-bom = { group = "androidx.compose", name = "compose-bom", version.ref = "composeBom" }
+androidx-ui = { group = "androidx.compose.ui", name = "ui", version.ref = "composeUi" }
+androidx-ui-graphics = { group = "androidx.compose.ui", name = "ui-graphics", version.ref = "composeUi" }
+androidx-ui-tooling = { group = "androidx.compose.ui", name = "ui-tooling", version.ref = "composeUi" }
+androidx-ui-tooling-preview = { group = "androidx.compose.ui", name = "ui-tooling-preview", version.ref = "composeUi" }
+androidx-ui-test-manifest = { group = "androidx.compose.ui", name = "ui-test-manifest", version.ref = "composeUi" }
+androidx-ui-test-junit4 = { group = "androidx.compose.ui", name = "ui-test-junit4", version.ref = "composeUi" }
+kotlinx-collections-immutable = { module = "org.jetbrains.kotlinx:kotlinx-collections-immutable", version.ref = "kotlinxCollectionsImmutable" }
+kotlinx-coroutines-test = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-test", version.ref = "kotlinx-coroutines" }
+kotlinx-serialization-json = { module = "org.jetbrains.kotlinx:kotlinx-serialization-json", version.ref = "kotlinxSerializationJson" }
+ktor-server-core = { group = "io.ktor", name = "ktor-server-core-jvm", version.ref = "ktor" }
+ktor-server-cio = { group = "io.ktor", name = "ktor-server-cio-jvm", version.ref = "ktor" }
+smooth-corner-rect-android-compose = { module = "com.github.racra:smooth-corner-rect-android-compose", version.ref = "smoothCornerRectAndroidCompose" }
+retrofit = { group = "com.squareup.retrofit2", name = "retrofit", version.ref = "retrofit" }
+converter-gson = { group = "com.squareup.retrofit2", name = "converter-gson", version.ref = "retrofit" }
+okhttp = { group = "com.squareup.okhttp3", name = "okhttp", version.ref = "okhttp" }
+logging-interceptor = { group = "com.squareup.okhttp3", name = "logging-interceptor", version.ref = "okhttp" }
+androidx-compose-material3 = { group = "androidx.compose.material3", name = "material3", version.ref = "material3" }
+androidx-compose-material3-adaptive = { group = "androidx.compose.material3.adaptive", name = "adaptive" }
+androidx-benchmark-macro-junit4 = { group = "androidx.benchmark", name = "benchmark-macro-junit4", version.ref = "benchmarkMacroJunit4" }
+junit-jupiter-api = { group = "org.junit.jupiter", name = "junit-jupiter-api", version.ref = "junitJupiter" }
+junit-jupiter-engine = { group = "org.junit.jupiter", name = "junit-jupiter-engine", version.ref = "junitJupiter" }
+junit-vintage-engine = { group = "org.junit.vintage", name = "junit-vintage-engine", version.ref = "junitJupiter" }
+mockk = { group = "io.mockk", name = "mockk", version.ref = "mockk" }
+mockk-android = { group = "io.mockk", name = "mockk-android", version.ref = "mockk" }
+turbine = { group = "app.cash.turbine", name = "turbine", version.ref = "turbine" }
+kotlinx-coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-android", version.ref = "kotlinx-coroutines" }
+jetbrains-kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }
+compose-compiler = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin"}
+dagger-hilt-android = { id = "com.google.dagger.hilt.android" , version.ref = "dagger" }
+ksp = { id = "com.google.devtools.ksp", version.ref = "ksp"}
+kotlin-serialization = { id = "org.jetbrains.kotlin.plugin.serialization", version.ref = "kotlin" }
+
+=== APP DEPS (FILTERED) ===
+alias(libs.plugins.dagger.hilt.android)
+alias(libs.plugins.kotlin.serialization)
+getByName("androidTest") {
+testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+testOptions {
+unitTests.isReturnDefaultValues = true
+unitTests.all { it.useJUnitPlatform() }
+arg("room.schemaLocation", "$projectDir/schemas")
+arg("room.incremental", "true")
+arg("room.generateKotlin", "true")
+implementation(libs.hilt.android)
+ksp(libs.hilt.android.compiler)
+implementation(libs.androidx.hilt.navigation.compose)
+implementation(libs.androidx.hilt.lifecycle.viewmodel.compose)
+implementation(libs.androidx.hilt.work)
+ksp(libs.androidx.hilt.compiler)
+implementation(libs.androidx.room.runtime)
+ksp(libs.androidx.room.compiler)
+implementation(libs.androidx.room.ktx)
+implementation(libs.androidx.room.paging)
+implementation(libs.androidx.media3.exoplayer)
+implementation(libs.androidx.media3.session)
+implementation(libs.androidx.media3.exoplayer.ffmpeg)
+implementation(libs.androidx.media3.exoplayer.midi)
+implementation(libs.androidx.media3.exoplayer.hls)
+implementation(libs.retrofit)
+implementation(libs.okhttp)
+implementation(libs.kotlinx.serialization.json)
+implementation(libs.ktor.server.core)
+implementation(libs.ktor.server.cio)
+implementation(libs.androidx.work.runtime.ktx)
+testImplementation(libs.junit.jupiter.api)
+testImplementation(libs.junit.jupiter.params)
+testRuntimeOnly(libs.junit.jupiter.engine)
+testImplementation(libs.junit)
+testRuntimeOnly(libs.junit.vintage.engine)
+testRuntimeOnly(libs.junitplatformlauncher)
+testImplementation(libs.kotlinx.coroutines.test)
+testImplementation(libs.mockk)
+testImplementation(libs.turbine)
+testImplementation(libs.truth)
+testImplementation(libs.org.json)
+testImplementation(libs.androidx.test.core)
+testImplementation(libs.androidx.junit)
+testImplementation(kotlin("test"))
+androidTestImplementation(libs.androidx.junit)
+androidTestImplementation(libs.androidx.espresso.core)
+androidTestImplementation(libs.androidx.test.core)
+androidTestImplementation(libs.androidx.test.rules)
+androidTestImplementation(libs.androidx.room.testing)
+androidTestImplementation(libs.truth)
+androidTestImplementation(libs.mockk.android)
+androidTestImplementation(libs.worktesting)
+androidTestImplementation(platform(libs.androidx.compose.bom))
+androidTestImplementation(libs.androidx.ui.test.junit4)
+androidTestImplementation(libs.androidx.uiautomator)
+debugImplementation(libs.androidx.ui.test.manifest)
+tasks.withType<Test> {
+useJUnitPlatform()
+
+=== PACKAGE TREE ===
+app\src\main\java\com
+app\src\main\java\com\lostf1sh
+app\src\main\java\com\lostf1sh\pixelplayeross
+app\src\main\java\com\lostf1sh\pixelplayeross\data
+app\src\main\java\com\lostf1sh\pixelplayeross\di
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation
+app\src\main\java\com\lostf1sh\pixelplayeross\ui
+app\src\main\java\com\lostf1sh\pixelplayeross\utils
+app\src\main\java\com\lostf1sh\pixelplayeross\data\abloop
+app\src\main\java\com\lostf1sh\pixelplayeross\data\automation
+app\src\main\java\com\lostf1sh\pixelplayeross\data\backup
+app\src\main\java\com\lostf1sh\pixelplayeross\data\database
+app\src\main\java\com\lostf1sh\pixelplayeross\data\diagnostics
+app\src\main\java\com\lostf1sh\pixelplayeross\data\equalizer
+app\src\main\java\com\lostf1sh\pixelplayeross\data\favorites
+app\src\main\java\com\lostf1sh\pixelplayeross\data\haptics
+app\src\main\java\com\lostf1sh\pixelplayeross\data\image
+app\src\main\java\com\lostf1sh\pixelplayeross\data\jellyfin
+app\src\main\java\com\lostf1sh\pixelplayeross\data\keepplaying
+app\src\main\java\com\lostf1sh\pixelplayeross\data\library
+app\src\main\java\com\lostf1sh\pixelplayeross\data\listenbrainz
+app\src\main\java\com\lostf1sh\pixelplayeross\data\loudness
+app\src\main\java\com\lostf1sh\pixelplayeross\data\media
+app\src\main\java\com\lostf1sh\pixelplayeross\data\model
+app\src\main\java\com\lostf1sh\pixelplayeross\data\musicbrainz
+app\src\main\java\com\lostf1sh\pixelplayeross\data\navidrome
+app\src\main\java\com\lostf1sh\pixelplayeross\data\network
+app\src\main\java\com\lostf1sh\pixelplayeross\data\observer
+app\src\main\java\com\lostf1sh\pixelplayeross\data\offline
+app\src\main\java\com\lostf1sh\pixelplayeross\data\paging
+app\src\main\java\com\lostf1sh\pixelplayeross\data\playlist
+app\src\main\java\com\lostf1sh\pixelplayeross\data\preferences
+app\src\main\java\com\lostf1sh\pixelplayeross\data\provider
+app\src\main\java\com\lostf1sh\pixelplayeross\data\radio
+app\src\main\java\com\lostf1sh\pixelplayeross\data\repository
+app\src\main\java\com\lostf1sh\pixelplayeross\data\service
+app\src\main\java\com\lostf1sh\pixelplayeross\data\shuffle
+app\src\main\java\com\lostf1sh\pixelplayeross\data\stats
+app\src\main\java\com\lostf1sh\pixelplayeross\data\stream
+app\src\main\java\com\lostf1sh\pixelplayeross\data\update
+app\src\main\java\com\lostf1sh\pixelplayeross\data\waveform
+app\src\main\java\com\lostf1sh\pixelplayeross\data\worker
+app\src\main\java\com\lostf1sh\pixelplayeross\data\backup\format
+app\src\main\java\com\lostf1sh\pixelplayeross\data\backup\history
+app\src\main\java\com\lostf1sh\pixelplayeross\data\backup\model
+app\src\main\java\com\lostf1sh\pixelplayeross\data\backup\module
+app\src\main\java\com\lostf1sh\pixelplayeross\data\backup\restore
+app\src\main\java\com\lostf1sh\pixelplayeross\data\backup\validation
+app\src\main\java\com\lostf1sh\pixelplayeross\data\jellyfin\model
+app\src\main\java\com\lostf1sh\pixelplayeross\data\jellyfin\playlist
+app\src\main\java\com\lostf1sh\pixelplayeross\data\navidrome\model
+app\src\main\java\com\lostf1sh\pixelplayeross\data\navidrome\playback
+app\src\main\java\com\lostf1sh\pixelplayeross\data\navidrome\playlist
+app\src\main\java\com\lostf1sh\pixelplayeross\data\navidrome\playqueue
+app\src\main\java\com\lostf1sh\pixelplayeross\data\navidrome\sync
+app\src\main\java\com\lostf1sh\pixelplayeross\data\network\deezer
+app\src\main\java\com\lostf1sh\pixelplayeross\data\network\jellyfin
+app\src\main\java\com\lostf1sh\pixelplayeross\data\network\lyrics
+app\src\main\java\com\lostf1sh\pixelplayeross\data\network\navidrome
+app\src\main\java\com\lostf1sh\pixelplayeross\data\playlist\importer
+app\src\main\java\com\lostf1sh\pixelplayeross\data\playlist\nlp
+app\src\main\java\com\lostf1sh\pixelplayeross\data\service\auto
+app\src\main\java\com\lostf1sh\pixelplayeross\data\service\player
+app\src\main\java\com\lostf1sh\pixelplayeross\data\service\tile
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\components
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\equalizer
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\importer
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\jellyfin
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\library
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\model
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\navidrome
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\navigation
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\radio
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\recap
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\screens
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\selection
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\settings
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\share
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\splash
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\stats
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\utils
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\viewmodel
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\components\brickbreaker
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\components\collage
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\components\expressive
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\components\external
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\components\player
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\components\scoped
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\components\snapping
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\components\subcomps
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\equalizer\advanced
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\jellyfin\auth
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\jellyfin\dashboard
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\navidrome\auth
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\navidrome\dashboard
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\navidrome\favorites
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\navidrome\playqueue
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\navidrome\streaming
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\screens\search
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\settings\icons
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\settings\search
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\viewmodel\exts
+app\src\main\java\com\lostf1sh\pixelplayeross\ui\glancewidget
+app\src\main\java\com\lostf1sh\pixelplayeross\ui\theme
+app\src\main\java\com\lostf1sh\pixelplayeross\utils\shapes
+
+=== KEY FILES ===
+app\src\main\java\com\lostf1sh\pixelplayeross\data\backup\module\ArtistImagesModuleHandler.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\backup\module\AudioBookmarksModuleHandler.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\backup\module\BackupModuleHandler.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\backup\module\EngagementStatsModuleHandler.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\backup\module\EqualizerModuleHandler.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\backup\module\FavoritesModuleHandler.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\backup\module\GlobalSettingsModuleHandler.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\backup\module\LyricsModuleHandler.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\backup\module\PlaybackHistoryModuleHandler.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\backup\module\PlaylistsModuleHandler.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\backup\module\QuickFillModuleHandler.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\backup\module\SearchHistoryModuleHandler.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\backup\module\TransitionsModuleHandler.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\backup\validation\ModuleSchemaValidator.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\database\JellyfinPlaylistEntity.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\database\JellyfinSongEntity.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\database\LocalPlaylistDao.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\database\NavidromePlaylistEntity.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\database\NavidromeSongEntity.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\database\PixelPlayerDatabase.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\database\PlaylistEntity.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\database\PlaylistSongEntity.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\database\PlaylistWithSongsEntity.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\database\SongEntity.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\database\TransitionDao.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\database\TransitionRuleEntity.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\equalizer\PlaylistEqAssignments.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\equalizer\PlaylistEqController.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\jellyfin\model\JellyfinPlaylist.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\jellyfin\playlist\JellyfinPlaylistWriteBack.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\jellyfin\playlist\JellyfinPlaylistWriteBackStore.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\jellyfin\playlist\JellyfinPlaylistWriteBackWorker.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\model\PlaybackQueueSnapshot.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\model\PlayList.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\model\SmartPlaylistRule.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\model\Transition.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\navidrome\model\NavidromePlaylist.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\navidrome\playback\NavidromePlaybackReporter.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\navidrome\playlist\NavidromeAppPlaylistIds.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\navidrome\playlist\NavidromePlaylistOps.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\navidrome\playlist\NavidromePlaylistWriteBack.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\navidrome\playlist\NavidromePlaylistWriteBackStore.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\navidrome\sync\NavidromePlaylistSync.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\playlist\importer\PlaylistMatcher.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\playlist\importer\PlaylistTextNormalizer.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\playlist\importer\PlaylistTextParser.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\playlist\nlp\PlaylistIntentEngine.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\playlist\nlp\SmartMixRequest.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\playlist\NlpPlaylistGenerator.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\playlist\PlaylistOrderMerge.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\playlist\PlaylistSongSearch.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\playlist\SmartPlaylistBuilder.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\preferences\LibraryNavigationMode.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\preferences\PlaylistPreferencesRepository.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\repository\MusicRepository.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\repository\MusicRepositoryImpl.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\repository\TransitionRepository.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\repository\TransitionRepositoryImpl.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\service\MusicService.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\service\PlaybackActivityTracker.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\service\PlaybackSnapshotItemCache.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\service\player\CloudPlaybackUriResolver.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\service\player\SmartCrossfadePlanner.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\service\player\TransitionController.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\service\tile\LastPlaylistTileService.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\stats\PlaybackStatsRepository.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\data\worker\NavidromePlaylistWriteBackWorker.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\di\AppModule.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\di\BackupModule.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\di\NetworkModule.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\MainActivity.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\MainActivityIntentContract.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\PixelPlayerApplication.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\components\BackupModuleSelectionDialog.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\components\DeletePlaylistsConfirmationDialog.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\components\PlaybackSpeedControls.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\components\player\AnimatedPlaybackControls.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\components\player\PlaybackSpeedBottomSheet.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\components\PlayerInternalNavigationBar.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\components\PlayerNavigationRail.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\components\PlaylistArtCollage.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\components\PlaylistBottomSheet.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\components\PlaylistContainer.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\components\PlaylistCover.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\components\PlaylistCreationDialogs.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\components\PlaylistEqSheet.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\components\PlaylistMultiSelectionBottomSheet.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\components\scoped\CustomNavigationBarItem.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\components\scoped\PlayerAlbumNavigationEffect.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\components\scoped\PlayerArtistNavigationEffect.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\components\SmartMixEntry.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\components\SmartMixHost.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\importer\PlaylistImportScreen.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\importer\PlaylistImportViewModel.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\navigation\AppNavigation.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\navigation\NavigationTransitionBackGuard.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\navigation\Transitions.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\screens\CreatePlaylistScreen.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\screens\EditTransitionScreen.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\screens\LibraryPlaybackAwareSongItem.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\screens\LibraryPlaylistsFabMenu.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\screens\PlaylistDetailScreen.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\viewmodel\FolderNavigationStateHolder.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\viewmodel\PlaybackAudioMetadataResolver.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\viewmodel\PlaybackQueueSource.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\viewmodel\PlaybackSpeedScope.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\viewmodel\PlaybackStateHolder.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\viewmodel\PlaylistDismissUndoStateHolder.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\viewmodel\PlaylistEqViewModel.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\viewmodel\PlaylistSelectionStateHolder.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\viewmodel\PlaylistTagPool.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\viewmodel\PlaylistViewModel.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\viewmodel\SmartMixStateHolder.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\viewmodel\SmartMixViewModel.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\presentation\viewmodel\TransitionViewModel.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\utils\PlaybackSpeedUtils.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\utils\PlaylistCoverColors.kt
+app\src\main\java\com\lostf1sh\pixelplayeross\utils\SearchPlaybackQueue.kt
+
+

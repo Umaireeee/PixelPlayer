@@ -28,7 +28,7 @@ You are executing a token-budgeted, phase-by-phase build on `PixelPlayer`.
 
 ## PROGRESS CHECKLIST
 ### Milestone 1 â€” Offline Audio Intelligence & Smart Reorder
-- [ ] **M1.1** Domain models & `CamelotWheel` harmonic/BPM math + JUnit 5 tests
+- [x] **M1.1** Domain models & `CamelotWheel` harmonic/BPM math + JUnit 5 tests
 - [ ] **M1.2** `SmartReorderEngine` (Smooth / Build / Wind-Down / Wave Arc) + Guardrails + JUnit 5 tests
 - [ ] **M1.3** Isolated `DjDatabase` (Room entities/DAOs) + Hilt `DjModule`
 - [ ] **M1.4** Pure-Kotlin PCM DSP analyzers (BPM, Camelot Key, Energy/LUFS, Intro/Outro/Drop, 200-bin peaks) + JUnit 5 tests
