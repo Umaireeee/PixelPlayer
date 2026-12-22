@@ -2,9 +2,13 @@ package com.lostf1sh.pixelplayeross.dj.presentation
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.lostf1sh.pixelplayeross.data.preferences.UserPreferencesRepository
+import com.lostf1sh.pixelplayeross.dj.data.mix.DjMixConfig
+import com.lostf1sh.pixelplayeross.dj.data.mix.DjMixPreferences
 import com.lostf1sh.pixelplayeross.dj.data.semantic.DjSemanticRepository
 import com.lostf1sh.pixelplayeross.dj.data.semantic.SemanticEnrichmentState
 import com.lostf1sh.pixelplayeross.dj.data.semantic.VibePlaylistGenerator
+import com.lostf1sh.pixelplayeross.dj.domain.TransitionPreset
 import com.lostf1sh.pixelplayeross.dj.domain.VibePreset
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
@@ -25,7 +29,9 @@ data class VibePlaylistBuildUiState(
 @HiltViewModel
 class DjSemanticSettingsViewModel @Inject constructor(
     private val semanticRepository: DjSemanticRepository,
-    private val vibePlaylistGenerator: VibePlaylistGenerator
+    private val vibePlaylistGenerator: VibePlaylistGenerator,
+    private val djMixPreferences: DjMixPreferences,
+    private val userPreferencesRepository: UserPreferencesRepository
 ) : ViewModel() {
 
     val state: StateFlow<SemanticEnrichmentState> = semanticRepository
@@ -42,6 +48,13 @@ class DjSemanticSettingsViewModel @Inject constructor(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(5_000L),
             initialValue = ""
+        )
+
+    val mixConfig: StateFlow<DjMixConfig> = djMixPreferences.configFlow
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000L),
+            initialValue = DjMixConfig()
         )
 
     private val _playlistBuildState = MutableStateFlow(VibePlaylistBuildUiState())
@@ -103,5 +116,26 @@ class DjSemanticSettingsViewModel @Inject constructor(
                 )
             }
         }
+    }
+
+    fun setAutoMixEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            djMixPreferences.setAutoMixEnabled(enabled)
+            if (enabled) {
+                userPreferencesRepository.setCrossfadeEnabled(true)
+            }
+        }
+    }
+
+    fun setTransitionPreset(preset: TransitionPreset) {
+        viewModelScope.launch { djMixPreferences.setTransitionPreset(preset) }
+    }
+
+    fun setBassSwapEnabled(enabled: Boolean) {
+        viewModelScope.launch { djMixPreferences.setBassSwapEnabled(enabled) }
+    }
+
+    fun setLufsMatchEnabled(enabled: Boolean) {
+        viewModelScope.launch { djMixPreferences.setLufsMatchEnabled(enabled) }
     }
 }

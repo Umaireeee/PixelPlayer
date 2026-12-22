@@ -45,6 +45,7 @@ import com.lostf1sh.pixelplayeross.data.equalizer.EqualizerManager
 import com.lostf1sh.pixelplayeross.data.model.AudioOutputMode
 import com.lostf1sh.pixelplayeross.data.model.TransitionSettings
 import com.lostf1sh.pixelplayeross.data.offline.CloudOfflineRepository
+import com.lostf1sh.pixelplayeross.dj.dsp.DjBassSwapAudioProcessor
 import com.lostf1sh.pixelplayeross.utils.MediaItemBuilder
 import com.lostf1sh.pixelplayeross.utils.envelope
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -813,6 +814,7 @@ class DualPlayerEngine @Inject constructor(
     private var volumeBeforeFocusLoss: Float? = null
     /** Last offload enablement applied to each player, to avoid redundant live sink resets. */
     private val appliedOffloadEnabled = java.util.WeakHashMap<ExoPlayer, Boolean>()
+    private val bassSwapProcessors = java.util.WeakHashMap<ExoPlayer, DjBassSwapAudioProcessor>()
     private var lastPlayWhenReadyAtMs: Long = 0L
     private var lastPlayingAtMs: Long = 0L
     private var lastSeekAtMs: Long = 0L
@@ -1578,6 +1580,7 @@ class DualPlayerEngine @Inject constructor(
 
         invalidateActiveTransition()
         resetPreparedWindowState()
+        resetAllBassSwapProcessors()
         incomingTrackReplayGainVolume = null
         if (::playerA.isInitialized) {
             restoreVolumeBeforeTransition()
@@ -1660,6 +1663,7 @@ class DualPlayerEngine @Inject constructor(
 
             AudioDecoderPolicy.selectPlatformDecoders(mimeType, decoderInfos, outputMode)
         }
+        val bassSwapProcessor = DjBassSwapAudioProcessor()
         val renderersFactory = object : DefaultRenderersFactory(context) {
             override fun buildAudioSink(
                 context: Context,
@@ -1695,7 +1699,8 @@ class DualPlayerEngine @Inject constructor(
                         .setAudioProcessorChain(
                             DefaultAudioSink.DefaultAudioProcessorChain(
                                 HiResSampleRateCapAudioProcessor(),
-                                SurroundDownmixProcessor()
+                                SurroundDownmixProcessor(),
+                                bassSwapProcessor
                             )
                         )
                         .build()
@@ -1820,7 +1825,7 @@ class DualPlayerEngine @Inject constructor(
 
         val loadControl = buildAdaptiveLoadControl()
 
-        return ExoPlayer.Builder(context, renderersFactory)
+        val player = ExoPlayer.Builder(context, renderersFactory)
             .setMediaSourceFactory(DefaultMediaSourceFactory(resolvingFactory, extractorsFactory))
             .setLoadControl(loadControl)
             .build().apply {
@@ -1845,6 +1850,9 @@ class DualPlayerEngine @Inject constructor(
             setPreferredAudioDevice(preferredAudioDevice)
             playWhenReady = false
         }
+
+        bassSwapProcessors[player] = bassSwapProcessor
+        return player
     }
 
     private fun applyAudioOffloadPreferences(player: ExoPlayer) {
@@ -2248,6 +2256,7 @@ class DualPlayerEngine @Inject constructor(
         val shouldPublishMasterPlayer = auxiliaryPlayerPresented
         invalidateActiveTransition()
         resetPreparedWindowState()
+        resetAllBassSwapProcessors()
         playerB?.takeIf { it.mediaItemCount > 0 }?.let { auxiliaryPlayer ->
             try {
                 auxiliaryPlayer.stop()
@@ -2306,7 +2315,12 @@ class DualPlayerEngine @Inject constructor(
         volumeBeforeTransition = null
     }
 
-    fun performTransition(settings: TransitionSettings) {
+    private fun resetAllBassSwapProcessors() {
+        if (::playerA.isInitialized) bassSwapProcessors[playerA]?.highPassMix = 0f
+        playerB?.let { bassSwapProcessors[it]?.highPassMix = 0f }
+    }
+
+    fun performTransition(settings: TransitionSettings, bassSwap: Boolean = false) {
         transitionJob?.cancel()
         if (volumeBeforeTransition == null) {
             volumeBeforeTransition = playerA.volume.takeIf { it.isFinite() && it > 0f } ?: 1f
@@ -2316,7 +2330,7 @@ class DualPlayerEngine @Inject constructor(
         auxiliaryPlayerPresented = false
         transitionJob = scope.launch {
             try {
-                performOverlapTransition(settings)
+                performOverlapTransition(settings, bassSwap)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -2332,13 +2346,14 @@ class DualPlayerEngine @Inject constructor(
                     transitionRunning = false
                     auxiliaryPlayerPresented = false
                     lastTransitionFinishedAtMs = SystemClock.elapsedRealtime()
+                    resetAllBassSwapProcessors()
                     onTransitionFinishedListeners.forEach { it() }
                 }
             }
         }
     }
 
-    private suspend fun performOverlapTransition(settings: TransitionSettings) {
+    private suspend fun performOverlapTransition(settings: TransitionSettings, bassSwap: Boolean = false) {
         val auxiliaryPlayer = playerB
         if (auxiliaryPlayer == null || auxiliaryPlayer.mediaItemCount == 0) {
             restoreVolumeBeforeTransition()
@@ -2374,6 +2389,9 @@ class DualPlayerEngine @Inject constructor(
         val stepMs = 32L
         val startedAtMs = SystemClock.elapsedRealtime()
 
+        val outgoingBassSwap = if (bassSwap) bassSwapProcessors[outgoingPlayer] else null
+        val incomingBassSwap = if (bassSwap) bassSwapProcessors[incomingPlayer] else null
+        incomingBassSwap?.highPassMix = if (bassSwap) 0.85f else 0f
         while (true) {
             val elapsed = (SystemClock.elapsedRealtime() - startedAtMs).coerceAtMost(duration)
             val progress = (elapsed.toFloat() / duration).coerceIn(0f, 1f)
@@ -2383,9 +2401,18 @@ class DualPlayerEngine @Inject constructor(
             incomingPlayer.volume = (volIn * incomingTarget).coerceIn(0f, 1f)
             outgoingPlayer.volume = (volOut * outgoingStartVolume).coerceIn(0f, 1f)
 
+            if (bassSwap) {
+                val outHp = ((progress / 0.60f).coerceIn(0f, 1f)) * 0.85f
+                val inHp = (1f - progress).coerceIn(0f, 1f) * 0.85f
+                outgoingBassSwap?.highPassMix = outHp
+                incomingBassSwap?.highPassMix = inHp
+            }
+
             if (elapsed >= duration) break
             delay(stepMs)
         }
+        outgoingBassSwap?.highPassMix = 0f
+        incomingBassSwap?.highPassMix = 0f
 
         outgoingPlayer.volume = 0f
         incomingPlayer.volume = incomingTrackReplayGainVolume ?: 1f

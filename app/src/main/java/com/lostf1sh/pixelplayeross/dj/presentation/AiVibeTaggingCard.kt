@@ -1,6 +1,7 @@
 package com.lostf1sh.pixelplayeross.dj.presentation
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -9,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
@@ -17,6 +19,8 @@ import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -24,6 +28,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -41,6 +46,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.lostf1sh.pixelplayeross.dj.data.semantic.DeepSeekConfig
 import com.lostf1sh.pixelplayeross.dj.data.semantic.SemanticScanStatus
+import com.lostf1sh.pixelplayeross.dj.domain.TransitionPreset
 
 @Composable
 fun AiVibeTaggingCard(
@@ -50,6 +56,7 @@ fun AiVibeTaggingCard(
     val state by viewModel.state.collectAsStateWithLifecycle()
     val savedApiKey by viewModel.savedApiKey.collectAsStateWithLifecycle()
     val playlistBuildState by viewModel.playlistBuildState.collectAsStateWithLifecycle()
+    val mixConfig by viewModel.mixConfig.collectAsStateWithLifecycle()
 
     var apiKeyDraft by rememberSaveable { mutableStateOf("") }
     var baseUrlDraft by rememberSaveable { mutableStateOf(DeepSeekConfig.DEFAULT_BASE_URL) }
@@ -298,6 +305,69 @@ fun AiVibeTaggingCard(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
+            }
+
+            HorizontalDivider()
+
+            Text(
+                text = "Auto-Mix & Transitions",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text("Cue-Aligned Auto-Mix")
+                Switch(
+                    checked = mixConfig.autoMixEnabled,
+                    onCheckedChange = { viewModel.setAutoMixEnabled(it) }
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                TransitionPreset.entries.forEach { preset ->
+                    FilterChip(
+                        selected = mixConfig.transitionPreset == preset,
+                        onClick = { viewModel.setTransitionPreset(preset) },
+                        label = {
+                            Text(
+                                preset.name.lowercase().replaceFirstChar { it.uppercase() }
+                            )
+                        }
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text("DJ Bass-Swap Crossfade")
+                Switch(
+                    checked = mixConfig.bassSwapEnabled,
+                    onCheckedChange = { viewModel.setBassSwapEnabled(it) }
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text("LUFS Loudness Match")
+                Switch(
+                    checked = mixConfig.lufsMatchEnabled,
+                    onCheckedChange = { viewModel.setLufsMatchEnabled(it) }
+                )
             }
         }
     }

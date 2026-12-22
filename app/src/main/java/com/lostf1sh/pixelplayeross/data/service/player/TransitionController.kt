@@ -13,6 +13,10 @@ import com.lostf1sh.pixelplayeross.data.model.TransitionResolution
 import com.lostf1sh.pixelplayeross.data.model.TransitionSource
 import com.lostf1sh.pixelplayeross.data.preferences.UserPreferencesRepository
 import com.lostf1sh.pixelplayeross.data.repository.TransitionRepository
+import com.lostf1sh.pixelplayeross.dj.data.analysis.DjAnalysisRepository
+import com.lostf1sh.pixelplayeross.dj.data.mix.DjMixConfig
+import com.lostf1sh.pixelplayeross.dj.data.mix.DjMixPreferences
+import com.lostf1sh.pixelplayeross.dj.domain.CueTransitionPlanner
 import com.lostf1sh.pixelplayeross.utils.MediaItemBuilder
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -35,6 +39,7 @@ private data class TransitionSettingsSnapshot(
     val resolution: TransitionResolution,
     val isCrossfadeEnabled: Boolean,
     val isSmartEnabled: Boolean,
+    val djMixConfig: DjMixConfig,
 )
 
 /**
@@ -48,6 +53,8 @@ class TransitionController @Inject constructor(
     private val transitionRepository: TransitionRepository,
     private val userPreferencesRepository: UserPreferencesRepository,
     private val trackBpmRepository: TrackBpmRepository,
+    private val djAnalysisRepository: DjAnalysisRepository,
+    private val djMixPreferences: DjMixPreferences,
 ) {
     private var scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private var transitionListener: Player.Listener? = null
@@ -263,11 +270,13 @@ class TransitionController @Inject constructor(
                 settingsFlow,
                 isCrossfadeEnabledFlow,
                 userPreferencesRepository.smartCrossfadeEnabledFlow,
-            ) { resolution, isEnabled, isSmartEnabled ->
+                djMixPreferences.configFlow,
+            ) { resolution, isEnabled, isSmartEnabled, djMixConfig ->
                 TransitionSettingsSnapshot(
                     resolution = resolution,
                     isCrossfadeEnabled = isEnabled,
                     isSmartEnabled = isSmartEnabled,
+                    djMixConfig = djMixConfig,
                 )
             }.distinctUntilChanged()
             .collectLatest { snapshot ->
@@ -350,13 +359,37 @@ class TransitionController @Inject constructor(
                     null
                 }
 
+                val cuePlan = if (
+                    snapshot.djMixConfig.autoMixEnabled &&
+                    resolution.source != TransitionSource.PLAYLIST_SPECIFIC
+                ) {
+                    val profiles = djAnalysisRepository.getProfilesForSongs(listOf(fromTrackId, toTrackId))
+                    CueTransitionPlanner.plan(
+                        outgoing = profiles[fromTrackId],
+                        incoming = profiles[toTrackId],
+                        baseSettings = smartPlan?.settings ?: settings,
+                        trackDurationMs = duration,
+                        preset = snapshot.djMixConfig.transitionPreset,
+                        minFadeMs = minFade,
+                        guardWindowMs = guardWindow,
+                        bassSwapEnabled = snapshot.djMixConfig.bassSwapEnabled,
+                        lufsMatchEnabled = snapshot.djMixConfig.lufsMatchEnabled,
+                    )
+                } else {
+                    null
+                }
+
                 val maxFadeDuration = (duration - guardWindow).coerceAtLeast(minFade)
-                val effectiveSettings = smartPlan?.settings ?: settings
+                val effectiveSettings = cuePlan?.settings ?: smartPlan?.settings ?: settings
                 val effectiveDuration = effectiveSettings.durationMs.toLong()
                     .coerceAtLeast(minFade)
                     .coerceAtMost(maxFadeDuration)
 
-                val transitionPoint = smartPlan?.transitionPointMs ?: (duration - effectiveDuration)
+                val transitionPoint = cuePlan?.transitionPointMs
+                    ?: smartPlan?.transitionPointMs
+                    ?: (duration - effectiveDuration)
+                val incomingStartPositionMs = cuePlan?.incomingStartPositionMs ?: 0L
+                val useBassSwap = cuePlan?.useBassSwap ?: false
                 val preparePoint = (transitionPoint - PREPARE_NEXT_LEAD_TIME_MS).coerceAtLeast(0L)
 
                 Timber.tag("TransitionDebug").d(
@@ -372,10 +405,16 @@ class TransitionController @Inject constructor(
                     val remaining = (duration - player.currentPosition).coerceAtLeast(0L)
                     if (remaining > 0L) {
                         Timber.tag("TransitionDebug").d("Preparing next track for immediate overlap: %s", nextMediaItem.mediaId)
-                        engine.prepareNext(transitionTarget)
+                        engine.prepareNext(transitionTarget, incomingStartPositionMs)
                         val adjustedDuration = remaining.coerceAtMost(effectiveDuration)
                         Timber.tag("TransitionDebug").w("Already past transition point! Triggering immediately.")
-                        engine.performTransition(effectiveSettings.copy(durationMs = adjustedDuration.toInt()))
+                        if (engine.incomingTrackReplayGainVolume == null && cuePlan?.incomingGainScale != null) {
+                            engine.incomingTrackReplayGainVolume = cuePlan.incomingGainScale
+                        }
+                        engine.performTransition(
+                            effectiveSettings.copy(durationMs = adjustedDuration.toInt()),
+                            bassSwap = useBassSwap
+                        )
                     } else {
                         Timber.tag("TransitionDebug").w("Too close to end (%d ms left). Skipping to avoid glitch.", remaining)
                         engine.cancelNext()
@@ -389,7 +428,7 @@ class TransitionController @Inject constructor(
                 var nextPrepared = false
                 if (player.currentPosition >= preparePoint) {
                     Timber.tag("TransitionDebug").d("Preparing next track for overlap: %s", nextMediaItem.mediaId)
-                    engine.prepareNext(transitionTarget)
+                    engine.prepareNext(transitionTarget, incomingStartPositionMs)
                     nextPrepared = true
                 }
 
@@ -406,7 +445,7 @@ class TransitionController @Inject constructor(
                         val untilPrepare = preparePoint - currentPos
                         if (untilPrepare <= 0L) {
                             Timber.tag("TransitionDebug").d("Preparing next track for overlap: %s", nextMediaItem.mediaId)
-                            engine.prepareNext(transitionTarget)
+                            engine.prepareNext(transitionTarget, incomingStartPositionMs)
                             nextPrepared = true
                             continue
                         }
@@ -428,13 +467,19 @@ class TransitionController @Inject constructor(
                 if (isActive && player.isPlaying) {
                     if (!nextPrepared) {
                         Timber.tag("TransitionDebug").d("Preparing next track for overlap: %s", nextMediaItem.mediaId)
-                        engine.prepareNext(transitionTarget)
+                        engine.prepareNext(transitionTarget, incomingStartPositionMs)
                     }
                     val remaining = (duration - player.currentPosition).coerceAtLeast(0L)
                     if (remaining > 0L) {
                         val adjustedDuration = remaining.coerceAtMost(effectiveDuration)
                         Timber.tag("TransitionDebug").d("FIRING TRANSITION NOW!")
-                        engine.performTransition(effectiveSettings.copy(durationMs = adjustedDuration.toInt()))
+                        if (engine.incomingTrackReplayGainVolume == null && cuePlan?.incomingGainScale != null) {
+                            engine.incomingTrackReplayGainVolume = cuePlan.incomingGainScale
+                        }
+                        engine.performTransition(
+                            effectiveSettings.copy(durationMs = adjustedDuration.toInt()),
+                            bassSwap = useBassSwap
+                        )
                     } else {
                         Timber.tag("TransitionDebug").w("Too close to end (%d ms left). Skipping to avoid glitch.", remaining)
                         engine.cancelNext()
