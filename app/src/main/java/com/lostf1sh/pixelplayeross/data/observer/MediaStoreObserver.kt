@@ -38,7 +38,13 @@ class MediaStoreObserver @Inject constructor(
     private var isRegistered: Boolean = false
 
     init {
-        ProcessLifecycleOwner.get().lifecycle.addObserver(this)
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            ProcessLifecycleOwner.get().lifecycle.addObserver(this)
+        } else {
+            Handler(Looper.getMainLooper()).post {
+                ProcessLifecycleOwner.get().lifecycle.addObserver(this)
+            }
+        }
     }
 
     fun register() {
@@ -67,7 +73,13 @@ class MediaStoreObserver @Inject constructor(
 
     override fun onDestroy(owner: LifecycleOwner) {
         unregister()
-        owner.lifecycle.removeObserver(this)
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            owner.lifecycle.removeObserver(this)
+        } else {
+            Handler(Looper.getMainLooper()).post {
+                owner.lifecycle.removeObserver(this)
+            }
+        }
     }
 
     override fun onChange(selfChange: Boolean, uri: Uri?) {
