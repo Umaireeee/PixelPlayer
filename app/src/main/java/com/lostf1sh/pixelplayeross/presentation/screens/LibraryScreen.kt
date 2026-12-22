@@ -421,15 +421,10 @@ fun LibraryScreen(
     val canCreateServerPlaylists by playlistViewModel.canCreateServerPlaylists.collectAsStateWithLifecycle()
     val canCreateJellyfinPlaylists by playlistViewModel.canCreateJellyfinPlaylists.collectAsStateWithLifecycle()
 
-    // Straight to the playlist editor unless a server could host the playlist instead.
     val openNewPlaylist: () -> Unit = {
-        if (canCreateServerPlaylists || canCreateJellyfinPlaylists) {
-            showPlaylistCreationTypeDialog = true
-        } else {
-            createPlaylistOnServer = false
-            createPlaylistOnJellyfin = false
-            showCreatePlaylistDialog = true
-        }
+        createPlaylistOnServer = false
+        createPlaylistOnJellyfin = false
+        showCreatePlaylistDialog = true
     }
 
     val m3uImportLauncher = rememberLauncherForActivityResult(
@@ -1291,7 +1286,7 @@ fun LibraryScreen(
                                     onFolderClick = { playerViewModel.navigateToFolder(it) },
                                     onNavigateBack = { playerViewModel.navigateBackFolder() },
                                     isShuffleEnabled = isShuffleEnabled,
-                                    showStorageFilterButton = visibleCurrentTabId.hasStorageFilterButton(),
+                                    showStorageFilterButton = false,
                                     currentStorageFilter = playerUiState.currentStorageFilter,
                                     onStorageFilterClick = { playerViewModel.toggleStorageFilter() },
                                     showFolderPlayAllButton = visibleCurrentTabId == LibraryTabId.FOLDERS &&
@@ -1562,27 +1557,6 @@ fun LibraryScreen(
                                                 imageVector = Icons.Rounded.ViewModule
                                             )
                                         }
-                                    }
-                                    // Genres span every source, so "cloud only" would not change that tab.
-                                    if (!isFoldersTab && !isGenresTab) {
-                                        Spacer(modifier = Modifier.height(12.dp))
-                                        Text(
-                                            text = stringResource(R.string.presentation_batch_d_cloud_sources_heading),
-                                            style = MaterialTheme.typography.headlineSmall,
-                                            fontFamily = com.lostf1sh.pixelplayeross.ui.theme.RoundedSans,
-                                            fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
-                                            modifier = Modifier.padding(start = 2.dp, bottom = 8.dp)
-                                        )
-                                        com.lostf1sh.pixelplayeross.presentation.components.LibrarySheetToggleCard(
-                                            label = stringResource(R.string.presentation_batch_d_cloud_only),
-                                            checked = playerUiState.hideLocalMedia,
-                                            boxBackgroundColor = if (playerUiState.hideLocalMedia)
-                                                MaterialTheme.colorScheme.tertiary
-                                            else
-                                                MaterialTheme.colorScheme.surfaceContainerLow,
-                                            boxCornerRadius = if (playerUiState.hideLocalMedia) 18.dp else 50.dp,
-                                            onCheckedChange = { playerViewModel.setHideLocalMedia(it) }
-                                        )
                                     }
                                 }
                             )
@@ -1924,37 +1898,10 @@ fun LibraryScreen(
             showPlaylistCreationTypeDialog = false
             navController.navigateSafely(Screen.PlaylistImport.route)
         },
-        onServerSelected = if (canCreateServerPlaylists) {
-            {
-                showPlaylistCreationTypeDialog = false
-                createPlaylistOnServer = true
-                createPlaylistServerAccountId = null
-                createPlaylistOnJellyfin = false
-                showCreatePlaylistDialog = true
-            }
-        } else {
-            null
-        },
-        serverAccounts = serverPlaylistAccounts.map { account ->
-            account.id to stringResource(R.string.navidrome_accounts_source_badge, account.displayName, account.serverHost)
-        },
-        onServerAccountSelected = { accountId ->
-            showPlaylistCreationTypeDialog = false
-            createPlaylistOnServer = true
-            createPlaylistServerAccountId = accountId
-            createPlaylistOnJellyfin = false
-            showCreatePlaylistDialog = true
-        },
-        onJellyfinSelected = if (canCreateJellyfinPlaylists) {
-            {
-                showPlaylistCreationTypeDialog = false
-                createPlaylistOnServer = false
-                createPlaylistOnJellyfin = true
-                showCreatePlaylistDialog = true
-            }
-        } else {
-            null
-        }
+        onServerSelected = null,
+        serverAccounts = emptyList(),
+        onServerAccountSelected = {},
+        onJellyfinSelected = null
     )
 
     CreatePlaylistDialog(

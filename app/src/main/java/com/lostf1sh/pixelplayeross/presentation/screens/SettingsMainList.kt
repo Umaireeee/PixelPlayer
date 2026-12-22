@@ -118,14 +118,16 @@ internal sealed interface MainSettingsEntry {
  */
 internal val mainSettingsEntries: List<MainSettingsEntry> = buildList {
     SettingsCategory.entries
-        .filter { it != SettingsCategory.DEVICE_CAPABILITIES && it != SettingsCategory.ABOUT }
+        .filter {
+            it != SettingsCategory.EQUALIZER &&
+                it != SettingsCategory.DEVICE_CAPABILITIES &&
+                it != SettingsCategory.ABOUT
+        }
         .forEach { category ->
             add(MainSettingsEntry.Category(category))
             if (category == SettingsCategory.PLAYBACK) add(MainSettingsEntry.Destination.LYRICS)
         }
-    add(MainSettingsEntry.Destination.DOWNLOADS)
     add(MainSettingsEntry.Category(SettingsCategory.DEVICE_CAPABILITIES))
-    add(MainSettingsEntry.Destination.ACCOUNTS)
     add(MainSettingsEntry.Destination.UPDATES)
     add(MainSettingsEntry.Category(SettingsCategory.ABOUT))
 }

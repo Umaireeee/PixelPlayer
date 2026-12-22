@@ -356,7 +356,6 @@ fun HomeScreen(
     var whatsNewAnchor by remember { mutableStateOf<Rect?>(null) }
     val whatsNewProgress = remember { Animatable(0f) }
     var showBetaInfoBottomSheet by remember { mutableStateOf(false) }
-    var showStreamingProviderSheet by remember { mutableStateOf(false) }
     var songForOptions by remember { mutableStateOf<HomeSongOptions?>(null) }
     val sheetState = rememberModalSheetState()
     val betaSheetState = rememberModalSheetState()
@@ -453,9 +452,7 @@ fun HomeScreen(
                     onBetaClick = {
                         showBetaInfoBottomSheet = true
                     },
-                    onStreamingClick = {
-                          showStreamingProviderSheet = true
-                    },
+                    onStreamingClick = {},
                     onMenuClick = onOpenSidebar,
                     isScrolled = isScrolledPastThreshold.value,
                     onChangelogPositioned = { changelogButtonCoordinates = it },
@@ -677,50 +674,6 @@ fun HomeScreen(
                         }
                     }
 
-                    item(
-                        key = "foldable_dashboard_row",
-                        contentType = "foldable_dashboard_row"
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.Top
-                        ) {
-                            Box(modifier = Modifier.weight(1f)) {
-                                DailyMixSection(
-                                    songs = dailyMixSongs,
-                                    onClickOpen = {
-                                        navController.navigateSafely(Screen.DailyMixScreen.route)
-                                    },
-                                    onNavigateToAlbum = { song ->
-                                        navController.navigateSafelyReplacing(
-                                            route = Screen.AlbumDetail.createRoute(song.albumId),
-                                            patternToPop = Screen.AlbumDetail.route
-                                        )
-                                    },
-                                    onNavigateToArtist = { song ->
-                                        navController.navigateSafelyReplacing(
-                                            route = Screen.ArtistDetail.createRoute(song.artistId),
-                                            patternToPop = Screen.ArtistDetail.route
-                                        )
-                                    },
-                                    onNavigateToGenre = { song ->
-                                        song.genre?.let {
-                                            navController.navigateSafely(Screen.GenreDetail.createRoute(java.net.URLEncoder.encode(it, "UTF-8")))
-                                        }
-                                    },
-                                    playerViewModel = playerViewModel,
-                                    topSpacing = 0.dp
-                                )
-                            }
-                            Box(modifier = Modifier.weight(1f)) {
-                                StatsOverviewCard(
-                                    state = homeStatsOverviewState,
-                                    onClick = { navController.navigateSafely(Screen.Stats.route) }
-                                )
-                            }
-                        }
-                    }
-
                     if (jumpBackInItems.size >= JumpBackInMinItems) {
                         item(key = "jump_back_in", contentType = "jump_back_in") {
                             JumpBackInSection(
@@ -729,13 +682,6 @@ fun HomeScreen(
                                 modifier = Modifier.animateItem()
                             )
                         }
-                    }
-
-                    item(key = "smart_mix_entry", contentType = "smart_mix_entry") {
-                        SmartMixEntry(
-                            onClick = { smartMixViewModel.open(SmartMixTarget.Library) },
-                            modifier = Modifier.padding(horizontal = 16.dp),
-                        )
                     }
 
                     if (homeMixPreviewSongs.isNotEmpty()) {
@@ -774,38 +720,6 @@ fun HomeScreen(
                         }
                     }
                 } else {
-                    if (dailyMixSongs.isNotEmpty()) {
-                        item(
-                            key = "daily_mix_section",
-                            contentType = "daily_mix_section"
-                        ) {
-                            DailyMixSection(
-                                songs = dailyMixSongs,
-                                onClickOpen = {
-                                    navController.navigateSafely(Screen.DailyMixScreen.route)
-                                },
-                                onNavigateToAlbum = { song ->
-                                    navController.navigateSafelyReplacing(
-                                        route = Screen.AlbumDetail.createRoute(song.albumId),
-                                        patternToPop = Screen.AlbumDetail.route
-                                    )
-                                },
-                                onNavigateToArtist = { song ->
-                                    navController.navigateSafelyReplacing(
-                                        route = Screen.ArtistDetail.createRoute(song.artistId),
-                                        patternToPop = Screen.ArtistDetail.route
-                                    )
-                                },
-                                onNavigateToGenre = { song ->
-                                    song.genre?.let {
-                                        navController.navigateSafely(Screen.GenreDetail.createRoute(java.net.URLEncoder.encode(it, "UTF-8")))
-                                    }
-                                },
-                                playerViewModel = playerViewModel
-                            )
-                        }
-                    }
-
                     if (jumpBackInItems.size >= JumpBackInMinItems) {
                         item(key = "jump_back_in", contentType = "jump_back_in") {
                             JumpBackInSection(
@@ -814,13 +728,6 @@ fun HomeScreen(
                                 modifier = Modifier.animateItem()
                             )
                         }
-                    }
-
-                    item(key = "smart_mix_entry", contentType = "smart_mix_entry") {
-                        SmartMixEntry(
-                            onClick = { smartMixViewModel.open(SmartMixTarget.Library) },
-                            modifier = Modifier.padding(horizontal = 16.dp),
-                        )
                     }
 
                     if (recentlyPlayedSongs.size >= RecentlyPlayedSectionMinSongsToShow) {
@@ -887,17 +794,6 @@ fun HomeScreen(
                             )
                         }
                     }
-
-                    // Always shown, even before any listening history, so Stats stays reachable.
-                    item(
-                        key = "listening_stats_preview",
-                        contentType = "listening_stats_preview"
-                    ) {
-                        StatsOverviewCard(
-                            state = homeStatsOverviewState,
-                            onClick = { navController.navigateSafely(Screen.Stats.route) }
-                        )
-                    }
                 }
             }
         }
@@ -954,21 +850,6 @@ fun HomeScreen(
         ) {
             BetaInfoBottomSheet()
         }
-    }
-    if (showStreamingProviderSheet) {
-        val isNavidromeLoggedIn by streamingLoginViewModel.isNavidromeLoggedIn.collectAsStateWithLifecycle()
-        val isJellyfinLoggedIn by streamingLoginViewModel.isJellyfinLoggedIn.collectAsStateWithLifecycle()
-        StreamingProviderSheet(
-            onDismissRequest = { showStreamingProviderSheet = false },
-            isNavidromeLoggedIn = isNavidromeLoggedIn,
-            onNavigateToNavidromeDashboard = {
-                navController.navigateSafely(Screen.NavidromeDashboard.route)
-            },
-            isJellyfinLoggedIn = isJellyfinLoggedIn,
-            onNavigateToJellyfinDashboard = {
-                navController.navigateSafely(Screen.JellyfinDashboard.route)
-            }
-        )
     }
     songForOptions?.let { (song, queueSongs, queueName, playFromLibrary) ->
         RecentlyPlayedSongOptionsSheet(

@@ -688,7 +688,6 @@ fun FullPlayerContent(
             isQueueActive = isFoldableTwoPane && foldableRightPane == FoldableRightPane.QUEUE,
             onTimerClick = { showTimerSheet = true },
             isTimerActive = isTimerActive || isEndOfTrackTimerActive,
-            onEqualizerClick = onEqualizerClick,
             isLiveStation = RadioStationMedia.isStation(song.id)
         )
     }
@@ -831,14 +830,6 @@ fun FullPlayerContent(
                                             .weight(1f, fill = false)
                                     )
 
-                                    if (currentSong != null && currentSong.contentUriString.startsWith("http")) {
-                                        Icon(
-                                            imageVector = androidx.compose.material.icons.Icons.Rounded.Cloud,
-                                            contentDescription = stringResource(R.string.presentation_batch_g_player_cd_cloud_stream),
-                                            tint = LocalMaterialTheme.current.onPrimaryContainer.copy(alpha = 0.6f),
-                                            modifier = Modifier.padding(start = 8.dp).size(16.dp)
-                                        )
-                                    }
                                 }
                             }
                         }
@@ -1284,7 +1275,6 @@ private fun FullPlayerControlsSection(
     isQueueActive: Boolean,
     onTimerClick: () -> Unit,
     isTimerActive: Boolean,
-    onEqualizerClick: () -> Unit,
     isLiveStation: Boolean
 ) {
     val stableControlAnimationSpec = remember {
@@ -1350,16 +1340,8 @@ private fun FullPlayerControlsSection(
                 checkedContentColor = scheme.onSecondaryFixed,
                 onClick = onTimerClick
             )
-            val equalizerAction = PlayerToolbarAction(
-                icon = rememberVectorPainter(Icons.Rounded.GraphicEq),
-                label = stringResource(R.string.settings_category_equalizer_title),
-                checked = false,
-                checkedContainerColor = scheme.primary,
-                checkedContentColor = scheme.onPrimary,
-                onClick = onEqualizerClick
-            )
             // A live station has no queue order, repeat, lyrics or library favorite.
-            val actions = if (isLiveStation) persistentListOf(timerAction, equalizerAction) else persistentListOf(
+            val actions = if (isLiveStation) persistentListOf(timerAction) else persistentListOf(
                 PlayerToolbarAction(
                     icon = painterResource(R.drawable.rounded_shuffle_24),
                     label = stringResource(R.string.cd_shuffle),
@@ -1406,8 +1388,7 @@ private fun FullPlayerControlsSection(
                     checkedContentColor = scheme.onPrimary,
                     onClick = onQueueClick
                 ),
-                timerAction,
-                equalizerAction
+                timerAction
             )
             PlayerControlsToolbar(
                 actions = actions,

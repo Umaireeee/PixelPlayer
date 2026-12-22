@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       build_apk:
-        description: 'Build debug APK'
+        description: 'Build arm64 Release APK'
         type: boolean
         default: false
 
@@ -26,12 +26,47 @@ jobs:
       - name: Print Failure Details
         if: failure()
         run: grep -rn "<failure" -A 10 app/build/test-results/testDebugUnitTest/ || true
-      - name: Build Debug APK
+      - name: Build arm64 Release APK
         if: ${{ inputs.build_apk == true || contains(github.event.head_commit.message, '[apk]') }}
-        run: ./gradlew :app:assembleDebug -Ppixelplayer.enableAbiSplits=false --console=plain
-      - name: Upload Debug APK
+        run: >
+          ./gradlew :app:assembleRelease
+          -Ppixelplayer.enableAbiSplits=true
+          -Ppixelplayer.disableReleaseSigning=true
+          --console=plain
+      - name: Sign arm64 Release APK
+        if: ${{ inputs.build_apk == true || contains(github.event.head_commit.message, '[apk]') }}
+        env:
+          RELEASE_KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_B64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$RELEASE_KEYSTORE_B64" ]; then
+            echo "ERROR: Missing RELEASE_KEYSTORE_B64 secret in GitHub repo settings."
+            exit 1
+          fi
+          printf '%s' "$RELEASE_KEYSTORE_B64" | tr -d '\r\n ' | base64 --decode > /tmp/euphoria.jks
+          UNSIGNED_APK=$(find app/build/outputs/apk/release -name '*arm64-v8a*.apk' | head -n 1)
+          if [ -z "$UNSIGNED_APK" ]; then
+            echo "ERROR: arm64-v8a APK not found in app/build/outputs/apk/release"
+            ls -la app/build/outputs/apk/release
+            exit 1
+          fi
+          BUILD_TOOLS=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
+          mkdir -p dist-apk
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks /tmp/euphoria.jks \
+            --ks-pass "env:RELEASE_STORE_PASSWORD" \
+            --ks-key-alias "$RELEASE_KEY_ALIAS" \
+            --key-pass "env:RELEASE_KEY_PASSWORD" \
+            --out "dist-apk/Euphoria-PixelPlayer-arm64-release.apk" \
+            "$UNSIGNED_APK"
+          "$BUILD_TOOLS/apksigner" verify --verbose "dist-apk/Euphoria-PixelPlayer-arm64-release.apk"
+          rm -f /tmp/euphoria.jks
+      - name: Upload Release APK
         if: ${{ inputs.build_apk == true || contains(github.event.head_commit.message, '[apk]') }}
         uses: actions/upload-artifact@v4
         with:
-          name: euphoria-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+          name: euphoria-arm64-release-apk
+          path: dist-apk/Euphoria-PixelPlayer-arm64-release.apk

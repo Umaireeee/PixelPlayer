@@ -326,24 +326,6 @@ private fun DrawerContent(
             )
         }
 
-        if (SidebarShortcutKeys.STATS in enabledShortcuts) {
-            DrawerItem(
-                icon = rememberVectorPainter(Icons.Rounded.BarChart),
-                label = shortcutLabel(SidebarShortcutKeys.STATS),
-                selected = selectedRoute == DrawerDestination.Stats.route,
-                onClick = { onDestinationSelected(DrawerDestination.Stats) }
-            )
-        }
-
-        if (SidebarShortcutKeys.EQUALIZER in enabledShortcuts) {
-            DrawerItem(
-                icon = rememberVectorPainter(Icons.Rounded.GraphicEq),
-                label = shortcutLabel(SidebarShortcutKeys.EQUALIZER),
-                selected = selectedRoute == DrawerDestination.Equalizer.route,
-                onClick = { onDestinationSelected(DrawerDestination.Equalizer) }
-            )
-        }
-
         if (SidebarShortcutKeys.AUDIO_BOOKMARKS in enabledShortcuts) {
             DrawerItem(
                 icon = rememberVectorPainter(Icons.Rounded.Bookmark),
@@ -389,7 +371,9 @@ private fun ShortcutsConfigDialog(
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                SidebarShortcutKeys.ALL.forEach { key ->
+                SidebarShortcutKeys.ALL
+                    .filterNot { it == SidebarShortcutKeys.STATS || it == SidebarShortcutKeys.EQUALIZER }
+                    .forEach { key ->
                     val checked = key in tempShortcuts
                     Row(
                         modifier = Modifier
